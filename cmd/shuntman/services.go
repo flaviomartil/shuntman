@@ -84,9 +84,9 @@ func newRealPool(cfg supervisor.Config, log *slog.Logger) (pool, varWriter, erro
 	// The host's memory, which bounds a job's memory share; none on WSL.
 	deps.HostMem = machine.HostMemory(deps.Host)
 	deps.VM, deps.StateDir = vmBackend(deps.Host, home), supportDir()
-	// A docker VM waits for the installed coreslot to admit its room, asked
-	// through `shuntman hold`; without coreslot it starts at once.
-	deps.Coreslot, deps.Self = findCoreslot(home), self
+	// A docker VM waits for the installed robosled to admit its room, asked
+	// through `shuntman hold`; without robosled it starts at once.
+	deps.Robosled, deps.Self = findRobosled(home), self
 	sup = supervisor.New(cfg, deps)
 	return sup, gh, nil
 }
@@ -104,18 +104,18 @@ func vmBackend(host machine.Host, home string) *vm.Backend {
 	}
 }
 
-// findCoreslot is the installed coreslot, "" when there is none: the first
-// executable coreslot in ~/.local/bin, /opt/homebrew/bin and /usr/local/bin,
+// findRobosled is the installed robosled, "" when there is none: the first
+// executable robosled in ~/.local/bin, /opt/homebrew/bin and /usr/local/bin,
 // then on PATH, which under launchd holds few directories. The pool runs the
 // installed one and carries no copy of its protocol.
-func findCoreslot(home string) string {
+func findRobosled(home string) string {
 	for _, dir := range []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
-		path := filepath.Join(dir, "coreslot")
+		path := filepath.Join(dir, "robosled")
 		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
 			return path
 		}
 	}
-	path, err := exec.LookPath("coreslot")
+	path, err := exec.LookPath("robosled")
 	if err != nil {
 		return ""
 	}

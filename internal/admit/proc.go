@@ -29,11 +29,11 @@ type proc struct {
 
 // StartProc starts `path args...` in the pool's environment. The first line
 // on the child's stdout is the grant; the child's stderr goes to the default
-// logger at debug. The request ends by Withdraw or Close, so that coreslot can
+// logger at debug. The request ends by Withdraw or Close, so that robosled can
 // withdraw its ticket.
 func StartProc(path string, args []string) (Proc, error) {
 	cmd := exec.Command(path, args...)
-	cmd.Stderr = &debugWriter{log: slog.Default().With(slog.String("child", "coreslot"))}
+	cmd.Stderr = &debugWriter{log: slog.Default().With(slog.String("child", "robosled"))}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -92,7 +92,7 @@ func parseGrant(text string) (Grant, bool) {
 func (p *proc) Admitted() <-chan Grant { return p.admitted }
 func (p *proc) Done() <-chan int       { return p.done }
 
-// Withdraw sends SIGINT to coreslot.
+// Withdraw sends SIGINT to robosled.
 func (p *proc) Withdraw() { _ = p.cmd.Process.Signal(os.Interrupt) }
 
 // Close closes the hold's stdin.

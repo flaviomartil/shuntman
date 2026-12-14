@@ -17,9 +17,9 @@ func TestHoldWritesOneLine(t *testing.T) {
 	}{
 		"all set": {
 			env: map[string]string{
-				"CORESLOT_HOLD":       "h-1",
+				"ROBOSLED_HOLD":       "h-1",
 				"DOCKER_HOST":         "unix:///x/pool/docker.sock",
-				"CORESLOT_UNBUDGETED": "timeout",
+				"ROBOSLED_UNBUDGETED": "timeout",
 			},
 			want: map[string]string{"hold": "h-1", "unbudgeted": "timeout"},
 		},
