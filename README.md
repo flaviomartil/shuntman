@@ -510,6 +510,7 @@ on macOS 27, on `linux_amd64` and `linux_arm64` on bare Ubuntu 24.04 with Docker
 `linux_amd64` under WSL2, with Docker Engine and with Docker Desktop's WSL backend; CI runs
 `linux_amd64` as a service on `ubuntu-24.04`; `darwin_amd64` is untested
 ([Requirements](#requirements)).
+The same binaries are on PyPI: `uvx shuntman version` runs one, `pipx install shuntman` puts it on your `PATH`; the pool itself is installed by `install.sh`.
 
 Supported upstream: `actions/scaleset v0.5.0`, pinned exactly.
 
