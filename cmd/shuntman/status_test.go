@@ -91,7 +91,7 @@ func TestStatusNamesTheDockerClass(t *testing.T) {
 		want      string
 	}{
 		{"darwin", false, "not installed (no limactl)"},
-		{"linux", true, "not served here: /dev/kvm is not available"},
+		{"linux", true, "not served here: /dev/kvm or QEMU is not available"},
 	} {
 		snap := statusFixture()
 		snap.Projects = []supervisor.ProjectHealth{
@@ -345,38 +345,38 @@ func TestFetchHealthDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-// An entry with a coreslot gate gets one line under it: the runners parked
+// An entry with a robosled gate gets one line under it: the runners parked
 // and held, and the runners running without the budget with the last reason;
 // a gate that is off says so, why in words for a known reason, and the
 // reason /healthz carries; an unknown reason is shown alone. /healthz
-// carries the gate as "coreslot" on those entries alone. Mutation: the off
+// carries the gate as "robosled" on those entries alone. Mutation: the off
 // line without the words turns the gamma, delta and epsilon rows red.
-func TestStatusShowsCoreslot(t *testing.T) {
+func TestStatusShowsRobosled(t *testing.T) {
 	snap := statusFixture()
 	snap.Projects = []supervisor.ProjectHealth{
 		{Repo: "example/alpha", Healthy: true},
 		{Repo: "example/alpha", DockerClass: true, Healthy: true,
-			Coreslot: &admit.Health{State: "parked", Parked: 2, Held: 3}},
+			Robosled: &admit.Health{State: "parked", Parked: 2, Held: 3}},
 		{Repo: "example/beta", DockerClass: true, Healthy: true,
-			Coreslot: &admit.Health{State: "held", Held: 1, Unbudgeted: 1, LastUnbudgeted: "timeout"}},
+			Robosled: &admit.Health{State: "held", Held: 1, Unbudgeted: 1, LastUnbudgeted: "timeout"}},
 		{Repo: "example/gamma", DockerClass: true, Healthy: true,
-			Coreslot: &admit.Health{State: "unbudgeted", Reason: "not-installed"}},
+			Robosled: &admit.Health{State: "unbudgeted", Reason: "not-installed"}},
 		{Repo: "example/delta", Healthy: true,
-			Coreslot: &admit.Health{State: "unbudgeted", Reason: "coreslot-too-old"}},
+			Robosled: &admit.Health{State: "unbudgeted", Reason: "robosled-too-old"}},
 		{Repo: "example/epsilon", Healthy: true,
-			Coreslot: &admit.Health{State: "unbudgeted", Reason: "start"}},
+			Robosled: &admit.Health{State: "unbudgeted", Reason: "start"}},
 		{Repo: "example/omega", Healthy: true,
-			Coreslot: &admit.Health{State: "unbudgeted", Reason: "unknown"}},
+			Robosled: &admit.Health{State: "unbudgeted", Reason: "unknown"}},
 	}
 	svc, body := statusServices(http.StatusOK, snap, nil)
 	_, stdout, _ := do(t, svc, "status")
 	want := "  example/alpha           healthy\n" +
-		"  example/alpha (docker)  healthy\n    coreslot: parked 2, held 3\n" +
-		"  example/beta (docker)   healthy\n    coreslot: parked 0, held 1, unbudgeted 1 (timeout)\n" +
-		"  example/gamma (docker)  healthy\n    coreslot: off, jobs run without the memory budget: no coreslot was found, or it could not be run (not-installed)\n" +
-		"  example/delta           healthy\n    coreslot: off, jobs run without the memory budget: the installed coreslot is too old for the budget (coreslot-too-old)\n" +
-		"  example/epsilon         healthy\n    coreslot: off, jobs run without the memory budget: coreslot could not be started (start)\n" +
-		"  example/omega           healthy\n    coreslot: off, jobs run without the memory budget (unknown)\n"
+		"  example/alpha (docker)  healthy\n    robosled: parked 2, held 3\n" +
+		"  example/beta (docker)   healthy\n    robosled: parked 0, held 1, unbudgeted 1 (timeout)\n" +
+		"  example/gamma (docker)  healthy\n    robosled: off, jobs run without the memory budget: no robosled was found, or it could not be run (not-installed)\n" +
+		"  example/delta           healthy\n    robosled: off, jobs run without the memory budget: the installed robosled is too old for the budget (robosled-too-old)\n" +
+		"  example/epsilon         healthy\n    robosled: off, jobs run without the memory budget: robosled could not be started (start)\n" +
+		"  example/omega           healthy\n    robosled: off, jobs run without the memory budget (unknown)\n"
 	if !strings.Contains(stdout, want) {
 		t.Fatalf("stdout lacks\n%s\ngot:\n%s", want, stdout)
 	}
@@ -387,16 +387,16 @@ func TestStatusShowsCoreslot(t *testing.T) {
 	if err := json.Unmarshal(body, &back); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := back.Projects[0]["coreslot"]; ok {
-		t.Errorf("the container class's entry carries coreslot: %s", body)
+	if _, ok := back.Projects[0]["robosled"]; ok {
+		t.Errorf("the container class's entry carries robosled: %s", body)
 	}
 	for i, want := range []string{
 		`{"state":"parked","parked":2,"held":3,"unbudgeted":0}`,
 		`{"state":"held","parked":0,"held":1,"unbudgeted":1,"last_unbudgeted":"timeout"}`,
 		`{"state":"unbudgeted","reason":"not-installed","parked":0,"held":0,"unbudgeted":0}`,
 	} {
-		if got := string(back.Projects[i+1]["coreslot"]); got != want {
-			t.Errorf("project %d: coreslot %s, want %s", i+1, got, want)
+		if got := string(back.Projects[i+1]["robosled"]); got != want {
+			t.Errorf("project %d: robosled %s, want %s", i+1, got, want)
 		}
 	}
 }

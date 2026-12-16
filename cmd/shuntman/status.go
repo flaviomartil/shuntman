@@ -70,7 +70,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer, svc
 		_, _ = stdout.Write(body)
 		return code
 	}
-	_, _ = io.WriteString(stdout, formatStatus(snap, svc.goos))
+	_, _ = io.WriteString(stdout, formatStatus(snap))
 	return code
 }
 
@@ -102,11 +102,10 @@ func clean(s string) string {
 
 // formatStatus lays the snapshot out: one line for the pool, one per project
 // with the repository column padded to the longest, a line under a docker
-// project for its coreslot gate, and a line under a project for each job that
+// project for its robosled gate, and a line under a project for each job that
 // waits too long for a runner. Every string from the
-// snapshot goes through clean. goos is the client's OS, kept for callers that
-// name it; the docker-class entry now carries its own not-served reason.
-func formatStatus(s supervisor.Snapshot, goos string) string {
+// snapshot goes through clean.
+func formatStatus(s supervisor.Snapshot) string {
 	var b strings.Builder
 	docker, login := "ok", "ok"
 	if !s.Docker {
@@ -140,15 +139,15 @@ func formatStatus(s supervisor.Snapshot, goos string) string {
 		if p.NotInstalled {
 			state = "not installed (no limactl)"
 			if p.NotServed {
-				state = "not served here: /dev/kvm is not available"
+				state = "not served here: /dev/kvm or QEMU is not available"
 			}
 		}
 		if !p.Healthy {
 			state = "unhealthy: " + clean(p.Reason)
 		}
 		fmt.Fprintf(&b, "  %-*s  %s\n", width, name(p), state)
-		if p.Coreslot != nil {
-			fmt.Fprintf(&b, "    coreslot: %s\n", coreslotLine(*p.Coreslot))
+		if p.Robosled != nil {
+			fmt.Fprintf(&b, "    robosled: %s\n", robosledLine(*p.Robosled))
 		}
 		for _, j := range p.Stuck {
 			fmt.Fprintf(&b, "    queued %s: %s %s\n", time.Duration(j.QueuedS)*time.Second, clean(j.Job), clean(j.RunURL))
@@ -160,18 +159,18 @@ func formatStatus(s supervisor.Snapshot, goos string) string {
 	return b.String()
 }
 
-// offReasons words the reasons a coreslot gate turns off. The reason itself
+// offReasons words the reasons a robosled gate turns off. The reason itself
 // follows in parentheses, as /healthz carries it.
 var offReasons = map[string]string{
-	admit.ReasonTooOld:       "the installed coreslot is too old for the budget",
-	admit.ReasonNotInstalled: "no coreslot was found, or it could not be run",
-	admit.ReasonStart:        "coreslot could not be started",
+	admit.ReasonTooOld:       "the installed robosled is too old for the budget",
+	admit.ReasonNotInstalled: "no robosled was found, or it could not be run",
+	admit.ReasonStart:        "robosled could not be started",
 }
 
-// coreslotLine is a project's coreslot gate: that it is off and why, or its
+// robosledLine is a project's robosled gate: that it is off and why, or its
 // runners parked and held, and the runners running without the budget with
 // the last reason.
-func coreslotLine(c admit.Health) string {
+func robosledLine(c admit.Health) string {
 	if c.State == "unbudgeted" {
 		if why, ok := offReasons[c.Reason]; ok {
 			return fmt.Sprintf("off, jobs run without the memory budget: %s (%s)", why, c.Reason)

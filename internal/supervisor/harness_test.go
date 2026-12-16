@@ -722,9 +722,9 @@ func (f *fakeSettings) set(max int, invalid bool) {
 	f.max, f.invalid = max, invalid
 }
 
-// ---- fake coreslot ----
+// ---- fake robosled ----
 
-// fakeRequest is one coreslot request. The test admits it, grants it outside
+// fakeRequest is one robosled request. The test admits it, grants it outside
 // the budget, ends it with a status, or lets it hang.
 type fakeRequest struct {
 	args     []string
@@ -740,7 +740,7 @@ type fakeRequest struct {
 func (r *fakeRequest) Admitted() <-chan admit.Grant { return r.admitted }
 func (r *fakeRequest) Done() <-chan int             { return r.done }
 
-// Withdraw gives the request up, as coreslot does on SIGINT (exit 130).
+// Withdraw gives the request up, as robosled does on SIGINT (exit 130).
 func (r *fakeRequest) Withdraw() {
 	r.mu.Lock()
 	r.withdrawn++
@@ -773,9 +773,9 @@ func (r *fakeRequest) counts() (withdrawn, closed int) {
 	return r.withdrawn, r.closed
 }
 
-// fakeCoreslot is Deps.AdmitStart. AutoAdmit admits every request at once;
+// fakeRobosled is Deps.AdmitStart. AutoAdmit admits every request at once;
 // otherwise each request started is sent on started.
-type fakeCoreslot struct {
+type fakeRobosled struct {
 	AutoAdmit bool
 	started   chan *fakeRequest
 
@@ -783,11 +783,11 @@ type fakeCoreslot struct {
 	reqs []*fakeRequest
 }
 
-func newFakeCoreslot() *fakeCoreslot {
-	return &fakeCoreslot{AutoAdmit: true, started: make(chan *fakeRequest, 16)}
+func newFakeRobosled() *fakeRobosled {
+	return &fakeRobosled{AutoAdmit: true, started: make(chan *fakeRequest, 16)}
 }
 
-func (f *fakeCoreslot) start(_ string, args []string) (admit.Proc, error) {
+func (f *fakeRobosled) start(_ string, args []string) (admit.Proc, error) {
 	r := &fakeRequest{args: args, admitted: make(chan admit.Grant, 1), done: make(chan int, 1)}
 	f.mu.Lock()
 	f.reqs = append(f.reqs, r)
@@ -801,20 +801,20 @@ func (f *fakeCoreslot) start(_ string, args []string) (admit.Proc, error) {
 	return r, nil
 }
 
-func (f *fakeCoreslot) requests() int {
+func (f *fakeRobosled) requests() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.reqs)
 }
 
 // next is the next request started, within defaultWait.
-func (f *fakeCoreslot) next(t *testing.T) *fakeRequest {
+func (f *fakeRobosled) next(t *testing.T) *fakeRequest {
 	t.Helper()
 	select {
 	case r := <-f.started:
 		return r
 	case <-time.After(defaultWait):
-		t.Fatal("no coreslot request started")
+		t.Fatal("no robosled request started")
 		return nil
 	}
 }
@@ -868,11 +868,11 @@ type harness struct {
 	mirror   *fakeMirror
 	freeGiB  float64
 	stateDir string
-	// coreslot is Deps.AdmitStart, admitting every request unless a test
-	// turns AutoAdmit off before start; coreslotPath is Deps.Coreslot, ""
+	// robosled is Deps.AdmitStart, admitting every request unless a test
+	// turns AutoAdmit off before start; robosledPath is Deps.Robosled, ""
 	// (the default) for a Mac without it.
-	coreslot     *fakeCoreslot
-	coreslotPath string
+	robosled     *fakeRobosled
+	robosledPath string
 
 	mu       sync.Mutex
 	images   map[string]string // identity -> image reference
@@ -916,7 +916,7 @@ func newHarness(t *testing.T, slots int, factor time.Duration, repos ...string) 
 		// stopped: cleanups run last first, and a base build that ends while
 		// the test does writes its key here.
 		stateDir:   t.TempDir(),
-		coreslot:   newFakeCoreslot(),
+		robosled:   newFakeRobosled(),
 		images:     map[string]string{},
 		checkErr:   map[string]error{},
 		runnerErr:  map[string]error{},
@@ -1055,9 +1055,9 @@ func (h *harness) deps() Deps {
 		VM:         h.vmBackend(),
 		Mirror:     h.mirrorDep(),
 		StateDir:   h.stateDir,
-		Coreslot:   h.coreslotPath,
+		Robosled:   h.robosledPath,
 		Self:       "/opt/example/bin/shuntman",
-		AdmitStart: h.coreslot.start,
+		AdmitStart: h.robosled.start,
 	}
 }
 

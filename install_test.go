@@ -2072,6 +2072,7 @@ func TestLinuxInstallPlan(t *testing.T) {
 // a host that serves only container jobs.
 func TestLinuxInstallReportsTheDockerClassTools(t *testing.T) {
 	e := linuxEnv(t, false)
+	e.vars["SHUNTMAN_INSTALL_TOOL_PATH"] = e.stubs
 	out, err := e.install("--dry-run")
 	if err != nil {
 		t.Fatalf("a host without the docker class's tools must still install: %v\n%s", err, out)

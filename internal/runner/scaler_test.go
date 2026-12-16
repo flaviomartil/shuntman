@@ -469,7 +469,7 @@ func TestNoJobExitsCountOnlyRunnersThatNeverTookAJob(t *testing.T) {
 	}
 }
 
-// fakeAdmit is the coreslot gate as a scaler sees it: each Bind waits for its
+// fakeAdmit is the robosled gate as a scaler sees it: each Bind waits for its
 // answer, or for its context (false).
 type fakeAdmit struct {
 	bound chan string
@@ -603,8 +603,8 @@ func parkHarness(t *testing.T, a *fakeAdmit, w *fakeWaker) *harness {
 
 // The runner is launched, parked, in the Desired that reserved it, and its
 // Bind waits beside it. Mutation: Bind before the launch leaves nothing
-// launched while coreslot has no room.
-func TestLaunchDoesNotWaitForCoreslot(t *testing.T) {
+// launched while robosled has no room.
+func TestLaunchDoesNotWaitForRobosled(t *testing.T) {
 	a, w := newFakeAdmit(), &fakeWaker{}
 	h := parkHarness(t, a, w)
 	desired(t, h.scaler, 1)

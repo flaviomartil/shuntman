@@ -4,7 +4,7 @@ Status: wired. The marker's `docker` block is parsed and validated (`internal/di
 builds a base and runs a job in a clone of it (`internal/vm`), and the supervisor serves the class
 (`internal/supervisor/dockerclass.go`). What the owner sees and does: [the runbook](runbook.md#the-docker-class).
 
-The class runs on macOS, and on Linux and WSL2 hosts with `/dev/kvm` (Lima runs the VM with
+The class runs on macOS. Support is new and untested on real Linux and WSL2 hosts with `/dev/kvm` (Lima runs the VM with
 QEMU/KVM there; a Mac uses `vz`). A pool that cannot run such a VM (a Mac without Lima, or a Linux
 or WSL2 host without `/dev/kvm`) serves the repository's container jobs, registers no
 `<identity>-docker` scale set and reports the class as not served here:
@@ -12,7 +12,7 @@ or WSL2 host without `/dev/kvm`) serves the repository's container jobs, registe
 ```
 pool v1.0.0 (7c4a8d0) on examplehost: docker ok, login ok, 6 slots, 0 in use
   alice/alpha           healthy
-  alice/alpha (docker)  not served here: /dev/kvm is not available
+  alice/alpha (docker)  not served here: /dev/kvm or QEMU is not available
 ```
 
 With `/dev/kvm`, Lima and QEMU, a Linux or WSL2 host serves the class on Linux/WSL2, and its
@@ -23,7 +23,8 @@ A pool job runs in a container on Docker Desktop's VM, as a non-root user, with 
 ([SECURITY.md](../SECURITY.md)). A job that needs a Docker daemon of its own, for example to build images or to
 run containers under gVisor, cannot run there. Mounting the socket would hand that job root over every other
 job and runner on the host. The docker class gives such a job a Linux VM of its own instead, so root inside it
-reaches nothing else.
+is isolated from other jobs. On Linux, Lima user-mode networking can still reach host loopback
+through `192.168.5.2`. Authenticate or isolate local services before enabling the class.
 
 ## Opt-in
 
@@ -71,7 +72,8 @@ before a repository commits the block.**
   the base's packages change only with the `limactl` version (in the key), and nothing runs an upgrade.
   A repository identity may have at most 24 characters, the room the VM names leave (Lima's socket paths
   are limited); a longer one fails the base build with that reason. On macOS the key and the Engine version
-  are stored in `~/Library/Application Support/shuntman/docker-base-<identity>.key` once a build succeeds, and
+  are stored in `~/Library/Application Support/shuntman/docker-base-<identity>.key` once a build succeeds
+  (`~/.local/share/shuntman/docker-base-<identity>.key` on Linux and WSL2), and
   checked at start and on every discovery pass; a key whose base is gone (deleted by hand, a wiped Lima home)
   is built again. A failed build keeps the old base and marks the class
   unhealthy (`docker base: …`), as a failed image build does, and is tried again on the next pass. Each
@@ -103,11 +105,11 @@ before a repository commits the block.**
   is checked before each build and each clone, against what the VMs already running use: the 15 GiB is a
   floor for each VM started, not room kept for the ones running. The job stays queued; the pool never moves
   it elsewhere.
-- A docker VM parks for coreslot. Where a [coreslot](runbook.md#coreslot) new enough for it is installed,
+- A docker VM parks for robosled. Where a [robosled](runbook.md#robosled) new enough for it is installed,
   the VM is cloned and booted as soon as GitHub assigns the job, and its runner takes the job and waits
-  before the first step until coreslot admits the VM's memory less what the parked VM holds (`4864M`
+  before the first step until robosled admits the VM's memory less what the parked VM holds (`4864M`
   for 6 GiB), under the label `<identity>:docker-vm`; the pool then wakes it with `limactl shell`. The
-  room is given back when the runner exits. Without coreslot, or with an older one, the VMs run at once, as before.
+  room is given back when the runner exits. Without robosled, or with an older one, the VMs run at once, as before.
 - A docker runner has no container: the Docker die events, the reconcile and the start-up sweep of
   containers never release or remove it. Its clone's end is its exit; an idle one beyond the assigned
   jobs, or one left at the drain bound, is removed by deleting its clone.

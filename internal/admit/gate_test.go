@@ -61,9 +61,9 @@ func (p *fakeProc) counts() (withdrawn, closed int) {
 	return p.withdrawn, p.closed
 }
 
-// fakeCoreslot starts fakeProcs. AutoAdmit admits every request at once with
+// fakeRobosled starts fakeProcs. AutoAdmit admits every request at once with
 // an empty grant; otherwise each started request is sent on started.
-type fakeCoreslot struct {
+type fakeRobosled struct {
 	AutoAdmit bool
 	err       error
 	started   chan *fakeProc
@@ -72,9 +72,9 @@ type fakeCoreslot struct {
 	procs []*fakeProc
 }
 
-func newFakeCoreslot() *fakeCoreslot { return &fakeCoreslot{started: make(chan *fakeProc, 16)} }
+func newFakeRobosled() *fakeRobosled { return &fakeRobosled{started: make(chan *fakeProc, 16)} }
 
-func (f *fakeCoreslot) start(path string, args []string) (Proc, error) {
+func (f *fakeRobosled) start(path string, args []string) (Proc, error) {
 	if f.err != nil {
 		f.mu.Lock()
 		f.procs = append(f.procs, nil)
@@ -93,14 +93,14 @@ func (f *fakeCoreslot) start(path string, args []string) (Proc, error) {
 	return p, nil
 }
 
-func (f *fakeCoreslot) starts() int {
+func (f *fakeRobosled) starts() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.procs)
 }
 
 // next is the next request started, within 1s.
-func (f *fakeCoreslot) next(t *testing.T) *fakeProc {
+func (f *fakeRobosled) next(t *testing.T) *fakeProc {
 	t.Helper()
 	select {
 	case p := <-f.started:
@@ -124,26 +124,26 @@ func (c *fakeClock) now() time.Time {
 
 type rig struct {
 	gate     *Gate
-	coreslot *fakeCoreslot
+	robosled *fakeRobosled
 	clock    *fakeClock
 	path     string
 	giveUp   chan time.Time // every Bind's GiveUp timer
 }
 
-// newRig builds a gate whose coreslot is a file in a temporary directory.
+// newRig builds a gate whose robosled is a file in a temporary directory.
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "coreslot")
+	path := filepath.Join(t.TempDir(), "robosled")
 	if err := os.WriteFile(path, []byte("v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{coreslot: newFakeCoreslot(), clock: &fakeClock{t: time.Unix(1_800_000_000, 0)}, path: path, giveUp: make(chan time.Time)}
+	r := &rig{robosled: newFakeRobosled(), clock: &fakeClock{t: time.Unix(1_800_000_000, 0)}, path: path, giveUp: make(chan time.Time)}
 	r.gate = New(Config{
-		Coreslot: path,
+		Robosled: path,
 		Label:    "alpha:docker-vm",
 		Self:     "/x/pool",
 		Size:     func() []string { return []string{"--mem", "6G"} },
-		Start:    r.coreslot.start,
+		Start:    r.robosled.start,
 		Clock:    r.clock.now,
 		After: func(d time.Duration) <-chan time.Time {
 			if d != GiveUp {
@@ -193,20 +193,20 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// A request carries the job's age at GitHub, so it waits in coreslot's order
+// A request carries the job's age at GitHub, so it waits in robosled's order
 // as if it had queued there then; a runner with no queue time carries none.
 // Neither has a timeout. Mutation: the age counted from Bind's own time
 // (now - now) gives 0.
 func TestBindCarriesTheJobQueueTime(t *testing.T) {
 	r := newRig(t)
-	r.coreslot.AutoAdmit = true
+	r.robosled.AutoAdmit = true
 	for _, queued := range []time.Time{r.clock.now().Add(-90 * time.Second), {}} {
 		if !r.gate.Bind(context.Background(), "r1", queued) {
 			t.Fatal("Bind = false")
 		}
 	}
 	age := []string{"--age", "90000"}
-	for i, p := range r.coreslot.procs {
+	for i, p := range r.robosled.procs {
 		want := slices.Concat([]string{"run", "--restart=no", "--label", "alpha:docker-vm", "--mem", "6G"}, age, []string{"--", "/x/pool", "hold"})
 		if p.path != r.path || !slices.Equal(p.args, want) {
 			t.Fatalf("request %d: %s %q, want %s %q", i, p.path, p.args, r.path, want)
@@ -220,7 +220,7 @@ func TestBindCarriesTheJobQueueTime(t *testing.T) {
 func TestBindWaitsForAdmission(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	stillWaiting(t, got)
 	eventually(t, "parked", func() bool {
 		h := r.gate.Health()
@@ -236,12 +236,12 @@ func TestBindWaitsForAdmission(t *testing.T) {
 }
 
 // Mutation: returning false on ctx's end without Withdraw (the ticket lingers
-// in coreslot's queue) turns it red.
+// in robosled's queue) turns it red.
 func TestBindWithdrawnByContext(t *testing.T) {
 	r := newRig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	got := r.bind(ctx, "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	cancel()
 	if answer(t, got) {
 		t.Fatal("Bind = true after its context ended")
@@ -256,7 +256,7 @@ func TestLateAdmissionIsClosed(t *testing.T) {
 	r := newRig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	got := r.bind(ctx, "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	cancel()
 	if answer(t, got) {
 		t.Fatal("Bind = true after its context ended")
@@ -274,9 +274,9 @@ func TestLateAdmissionIsClosed(t *testing.T) {
 func TestStopWakesParkedRunners(t *testing.T) {
 	r := newRig(t)
 	a := r.bind(context.Background(), "r1")
-	pa := r.coreslot.next(t)
+	pa := r.robosled.next(t)
 	b := r.bind(context.Background(), "r2")
-	pb := r.coreslot.next(t)
+	pb := r.robosled.next(t)
 	r.gate.Stop()
 	if !answer(t, a) || !answer(t, b) || !answer(t, r.bind(context.Background(), "r3")) {
 		t.Fatal("a parked Bind returned false after Stop")
@@ -286,7 +286,7 @@ func TestStopWakesParkedRunners(t *testing.T) {
 			t.Fatalf("withdrawn %d times, want 1", w)
 		}
 	}
-	if n := r.coreslot.starts(); n != 2 {
+	if n := r.robosled.starts(); n != 2 {
 		t.Fatalf("%d requests, want none after Stop", n)
 	}
 }
@@ -296,8 +296,8 @@ func TestStopWakesParkedRunners(t *testing.T) {
 func TestLatchWakesParkedRunners(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	p := r.coreslot.next(t)
-	r.gate.latch(ReasonTooOld, errors.New("coreslot is too old"))
+	p := r.robosled.next(t)
+	r.gate.latch(ReasonTooOld, errors.New("robosled is too old"))
 	if !answer(t, got) || r.gate.Budgeted() {
 		t.Fatal("a parked Bind not woken by the latch")
 	}
@@ -311,7 +311,7 @@ func TestLatchWakesParkedRunners(t *testing.T) {
 func TestGiveUpWithdrawsTheRequest(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	stillWaiting(t, got)
 	r.giveUp <- time.Time{}
 	if answer(t, got) {
@@ -327,7 +327,7 @@ func TestUnbudgetedGrantIsNoLatch(t *testing.T) {
 	r := newRig(t)
 	for i, text := range []string{"timeout", "x"} {
 		got := r.bind(context.Background(), fmt.Sprintf("r%d", i))
-		r.coreslot.next(t).admit(Grant{Hold: "h", Unbudgeted: text})
+		r.robosled.next(t).admit(Grant{Hold: "h", Unbudgeted: text})
 		if !answer(t, got) {
 			t.Fatalf("Bind = false for a grant unbudgeted %q", text)
 		}
@@ -339,28 +339,28 @@ func TestUnbudgetedGrantIsNoLatch(t *testing.T) {
 		t.Fatalf("health = %+v, want 2 unbudgeted, the last x, held", h)
 	}
 	got := r.bind(context.Background(), "r3")
-	r.coreslot.next(t).admit(Grant{Hold: "h"})
+	r.robosled.next(t).admit(Grant{Hold: "h"})
 	if !answer(t, got) {
 		t.Fatal("the next Bind = false")
 	}
-	if n := r.coreslot.starts(); n != 3 {
+	if n := r.robosled.starts(); n != 3 {
 		t.Fatalf("%d requests, want 3", n)
 	}
 }
 
-// A request that ends before its admission, 70 (coreslot failed) or 75 (the
+// A request that ends before its admission, 70 (robosled failed) or 75 (the
 // owner cancelled its ticket), wakes its runner without the budget.
 // Mutation: returning false for it (which leaves the job parked) turns it red.
 func TestFailedRequestRunsUnbudgeted(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r0")
-	r.coreslot.next(t).end(75)
+	r.robosled.next(t).end(75)
 	if !answer(t, got) {
 		t.Fatal("Bind = false after the request exited 75")
 	}
 	r.gate.Unbind("r0")
 	got = r.bind(context.Background(), "r1")
-	r.coreslot.next(t).end(70)
+	r.robosled.next(t).end(70)
 	if !answer(t, got) {
 		t.Fatal("Bind = false after the request exited 70")
 	}
@@ -381,7 +381,7 @@ func TestFailedRequestRunsUnbudgeted(t *testing.T) {
 func TestUsageExitLatchesUnbudgeted(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	r.coreslot.next(t).end(64)
+	r.robosled.next(t).end(64)
 	if !answer(t, got) {
 		t.Fatal("Bind = false after exit 64")
 	}
@@ -394,7 +394,7 @@ func TestUsageExitLatchesUnbudgeted(t *testing.T) {
 	if !answer(t, r.bind(context.Background(), "r2")) {
 		t.Fatal("a latched Bind = false")
 	}
-	if n := r.coreslot.starts(); n != 1 {
+	if n := r.robosled.starts(); n != 1 {
 		t.Fatalf("%d requests, want 1: a latched Bind starts no child", n)
 	}
 }
@@ -405,11 +405,11 @@ func TestStartFailureIsUnbudgeted(t *testing.T) {
 		err    error
 		reason string
 	}{
-		{&fs.PathError{Op: "fork/exec", Path: "/x/coreslot", Err: fs.ErrNotExist}, ReasonNotInstalled},
+		{&fs.PathError{Op: "fork/exec", Path: "/x/robosled", Err: fs.ErrNotExist}, ReasonNotInstalled},
 		{errors.New("too many open files"), ReasonStart},
 	} {
 		r := newRig(t)
-		r.coreslot.err = c.err
+		r.robosled.err = c.err
 		if !answer(t, r.bind(context.Background(), "r1")) {
 			t.Fatalf("Bind = false after the start error %v", c.err)
 		}
@@ -425,39 +425,39 @@ func TestStartFailureIsUnbudgeted(t *testing.T) {
 func TestLatchClearsOnNewBinary(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	r.coreslot.next(t).end(64)
+	r.robosled.next(t).end(64)
 	answer(t, got)
 	if r.gate.Budgeted() {
 		t.Fatal("Budgeted() = true with the same binary")
 	}
-	if err := os.WriteFile(r.path, []byte("v2, a newer coreslot"), 0o755); err != nil {
+	if err := os.WriteFile(r.path, []byte("v2, a newer robosled"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if !r.gate.Budgeted() {
 		t.Fatal("Budgeted() = false after the binary changed")
 	}
 	got = r.bind(context.Background(), "r2")
-	r.coreslot.next(t).admit(Grant{Hold: "h"})
-	if !answer(t, got) || r.coreslot.starts() != 2 {
-		t.Fatalf("after the change: %d requests, want 2", r.coreslot.starts())
+	r.robosled.next(t).admit(Grant{Hold: "h"})
+	if !answer(t, got) || r.robosled.starts() != 2 {
+		t.Fatalf("after the change: %d requests, want 2", r.robosled.starts())
 	}
 
-	// With no coreslot found, the latch never clears.
-	none := New(Config{Label: "alpha:docker-vm", Self: "/x/pool", Start: r.coreslot.start})
+	// With no robosled found, the latch never clears.
+	none := New(Config{Label: "alpha:docker-vm", Self: "/x/pool", Start: r.robosled.start})
 	if none.Budgeted() || none.Health().Reason != ReasonNotInstalled {
-		t.Fatalf("no coreslot: budgeted %v, health %+v", none.Budgeted(), none.Health())
+		t.Fatalf("no robosled: budgeted %v, health %+v", none.Budgeted(), none.Health())
 	}
-	if !none.Bind(context.Background(), "r3", time.Time{}) || r.coreslot.starts() != 2 {
-		t.Fatalf("no coreslot: Bind started a request (%d)", r.coreslot.starts())
+	if !none.Bind(context.Background(), "r3", time.Time{}) || r.robosled.starts() != 2 {
+		t.Fatalf("no robosled: Bind started a request (%d)", r.robosled.starts())
 	}
 }
 
 func TestUnbindClosesHold(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	waiting := r.bind(context.Background(), "r2")
-	q := r.coreslot.next(t)
+	q := r.robosled.next(t)
 	p.admit(Grant{Hold: "h-1"})
 	answer(t, got)
 	r.gate.Unbind("r2") // still waiting: no-op
@@ -477,7 +477,7 @@ func TestUnbindClosesHold(t *testing.T) {
 func TestHoldLostAfterBind(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
-	p := r.coreslot.next(t)
+	p := r.robosled.next(t)
 	p.admit(Grant{Hold: "h-1"})
 	answer(t, got)
 	p.end(1)
@@ -498,13 +498,13 @@ func TestCloseUnbindsAll(t *testing.T) {
 	var procs []*fakeProc
 	for _, name := range []string{"r1", "r2"} {
 		got := r.bind(context.Background(), name)
-		p := r.coreslot.next(t)
+		p := r.robosled.next(t)
 		p.admit(Grant{Hold: name})
 		answer(t, got)
 		procs = append(procs, p)
 	}
 	waiting := r.bind(context.Background(), "r3")
-	w := r.coreslot.next(t)
+	w := r.robosled.next(t)
 	r.gate.Close()
 	if !answer(t, waiting) {
 		t.Fatal("a parked Bind = false after Close")
@@ -528,20 +528,20 @@ func TestHealthPrecedence(t *testing.T) {
 		t.Fatalf("health = %+v, want idle", h)
 	}
 	got := r.bind(context.Background(), "r1")
-	r.coreslot.next(t).admit(Grant{Hold: "h"})
+	r.robosled.next(t).admit(Grant{Hold: "h"})
 	answer(t, got)
 	if h := r.gate.Health(); h.State != "held" {
 		t.Fatalf("health = %+v, want held", h)
 	}
 	waiting := r.bind(context.Background(), "r2")
-	w := r.coreslot.next(t)
+	w := r.robosled.next(t)
 	// Bind counts the runner parked just after its request started.
 	eventually(t, "one parked beside one held", func() bool {
 		h := r.gate.Health()
 		return h.State == "parked" && h.Held == 1 && h.Parked == 1
 	})
 	latched := r.bind(context.Background(), "r3")
-	r.coreslot.next(t).end(64)
+	r.robosled.next(t).end(64)
 	answer(t, latched)
 	if h := r.gate.Health(); h.State != "unbudgeted" || h.Reason != ReasonTooOld {
 		t.Fatalf("health = %+v, want unbudgeted over parked", h)
@@ -605,12 +605,12 @@ func TestStartProcReadsTheLine(t *testing.T) {
 	}
 }
 
-// fakeStatus writes a coreslot that prints body for `status --json`, after
+// fakeStatus writes a robosled that prints body for `status --json`, after
 // sleeping when body is "sleep", and records each `cancel <id>`.
 func fakeStatus(t *testing.T, body string) (path, cancelled string) {
 	t.Helper()
 	dir := t.TempDir()
-	path, cancelled = filepath.Join(dir, "coreslot"), filepath.Join(dir, "cancelled")
+	path, cancelled = filepath.Join(dir, "robosled"), filepath.Join(dir, "cancelled")
 	if err := os.WriteFile(filepath.Join(dir, "status.json"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestStartCancelsOrphanedRequests(t *testing.T) {
 		{"id":"2-b","label":"alpha:docker-vm","state":"dead"},
 		{"id":"3-c","label":"beta:docker-vm","state":"waiting"},
 		{"id":"4-d","label":"alpha:docker-vm","state":"waiting"}]}`)
-	New(Config{Coreslot: path, Label: "alpha:docker-vm"})
+	New(Config{Robosled: path, Label: "alpha:docker-vm"})
 	if b, _ := os.ReadFile(cancelled); string(b) != "1-a\n4-d\n" {
 		t.Fatalf("cancelled %q, want 1-a and 4-d", b)
 	}

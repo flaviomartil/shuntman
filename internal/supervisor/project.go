@@ -80,8 +80,8 @@ type project struct {
 	gen          int // the token generation client was built with
 	scaleSetID   int
 	scaler       *runner.Scaler
-	// gate is the project's coreslot gate, its scaler's Admit: always for the
-	// docker class, and for the container class when coreslot is installed.
+	// gate is the project's robosled gate, its scaler's Admit: always for the
+	// docker class, and for the container class when robosled is installed.
 	gate     *admit.Gate
 	listener *listener.Listener
 	// session is open, and this process opened it. Only a scale set this
@@ -171,7 +171,7 @@ func (pr *project) run() {
 		switch {
 		case errors.Is(err, errNoKVM):
 			if pr.s.firstNotServed(pr.repo) { // once per run: discovery starts the project again on every pass
-				pr.log.Info("not served here: /dev/kvm is not available")
+				pr.log.Info("not served here: /dev/kvm or QEMU is not available")
 			}
 		case errors.Is(err, errNotInstalled):
 			pr.log.Debug("the docker class is not installed here", "error", err.Error())
@@ -245,7 +245,7 @@ func (pr *project) setup() error {
 	if pr.docker {
 		start, survivors, waker = pr.startVM, nil, s.deps.VM
 	}
-	if pr.docker || s.deps.Coreslot != "" {
+	if pr.docker || s.deps.Robosled != "" {
 		gate = pr.newGate()
 		admitter = gate
 	}
@@ -751,7 +751,7 @@ func (pr *project) claimRefresh() bool {
 // or reap is aborted, and the runners left are removed. It reports false if
 // life ended first, leaving the session to Run.
 //
-// The runners parked for coreslot are woken first (the gate's Stop), to run
+// The runners parked for robosled are woken first (the gate's Stop), to run
 // without the budget; a running runner keeps its hold until it exits. Once
 // the wait is over every hold left is closed, and the scaler's goroutines are
 // joined before the runners left are removed.
@@ -1033,7 +1033,7 @@ func (pr *project) health() ProjectHealth {
 	pr.mu.Unlock()
 	if gate != nil {
 		c := gate.Health()
-		h.Coreslot = &c
+		h.Robosled = &c
 	}
 	if h.Healthy && sc != nil {
 		if n := sc.NoJobExits(); n >= noJobLimit {

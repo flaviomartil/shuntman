@@ -92,7 +92,10 @@ repository; its header has the details.
 
 ## Residual risk: host services are reachable from jobs
 
-What a job on the pool's network reaches of its host depends on the setup:
+A docker-class VM on Linux uses Lima user-mode networking. The guest can reach host loopback
+through `192.168.5.2`, so authenticate or isolate local services before enabling that class.
+
+What a container job on the pool's network reaches of its host depends on the setup:
 
 - **macOS with Docker Desktop.** `ExtraHosts` points the two host names `host.docker.internal` and
   `gateway.docker.internal` at the container's own loopback, so those names do not lead to the Mac.

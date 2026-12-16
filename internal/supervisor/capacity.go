@@ -29,16 +29,16 @@ func (s *Supervisor) requestCapacity() {
 	}
 }
 
-// admitsEvery is how often readAdmits reads coreslot; admitsFresh how long a
+// admitsEvery is how often readAdmits reads robosled; admitsFresh how long a
 // value read counts.
 const admitsEvery, admitsFresh = 15 * time.Second, 60 * time.Second
 
-// readAdmits reads coreslot's mem.admits_mib every admitsEvery until life
+// readAdmits reads robosled's mem.admits_mib every admitsEvery until life
 // ends, and asks capacities to look again. A failed read keeps the last value,
 // which counts until it is admitsFresh old.
 func (s *Supervisor) readAdmits(life context.Context) {
 	for {
-		if mib, err := admit.AdmitsMiB(life, s.deps.Coreslot); err == nil {
+		if mib, err := admit.AdmitsMiB(life, s.deps.Robosled); err == nil {
 			s.mu.Lock()
 			s.admitsMiB, s.admitsAt = mib, s.deps.Clock.Now()
 			s.mu.Unlock()
@@ -53,8 +53,8 @@ func (s *Supervisor) readAdmits(life context.Context) {
 }
 
 // free is the container slots a job could take now: the free slots, and no
-// more than coreslot's admits_mib holds a container's share of while it is
-// fresh. Without one it is the free slots, as on a Mac without coreslot.
+// more than robosled's admits_mib holds a container's share of while it is
+// fresh. Without one it is the free slots, as on a Mac without robosled.
 func (s *Supervisor) free(slots *runner.Slots) int {
 	n, per := slots.Free(), s.memoryPerJob()>>20
 	s.mu.Lock()

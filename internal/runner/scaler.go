@@ -95,7 +95,7 @@ type ScalerConfig struct {
 	Clock Clock
 }
 
-// Admitter is the coreslot gate as a Scaler uses it. Bind reports whether to
+// Admitter is the robosled gate as a Scaler uses it. Bind reports whether to
 // wake the parked runner: false when its context ended, or when it gave up,
 // and the runner is stopped. Unbind is called for every runner the scaler
 // forgets; an unknown name is a no-op. The gate never calls back into the
@@ -239,7 +239,7 @@ func (s *Scaler) activeLocked() int {
 // A start that fails ends this call's starts and is retried on the next.
 //
 // While Admit is budgeted each new runner is launched parked; this call never
-// waits for coreslot. queued are the GitHub queue times of the jobs this
+// waits for robosled. queued are the GitHub queue times of the jobs this
 // call's message assigned, one per new runner, oldest first.
 func (s *Scaler) Desired(ctx context.Context, count int, queued ...time.Time) int {
 	// Budgeted may stat a file: once per call, never under s.mu.
@@ -338,7 +338,7 @@ func (s *Scaler) park(name string, queued time.Time) {
 		case s.admit.Bind(ctx, name, queued):
 			s.wake(ctx, name)
 		case ctx.Err() == nil:
-			s.stop(name, "coreslot did not admit the parked runner in time; stopping it")
+			s.stop(name, "robosled did not admit the parked runner in time; stopping it")
 		}
 	})
 }

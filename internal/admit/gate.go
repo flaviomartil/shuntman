@@ -1,13 +1,13 @@
-// Package admit asks coreslot, the Mac's memory admission, for room for a
+// Package admit asks robosled, the Mac's memory admission, for room for a
 // runner that took its job and is parked before the job's first step. Each
-// parked runner gets one request: `coreslot run` with the class's size, whose
+// parked runner gets one request: `robosled run` with the class's size, whose
 // command, `shuntman hold`, reports the admission on one stdout line and then waits
 // on its stdin, so the room stays held until the pool closes that pipe.
 //
 // A request can only fail towards waking the runner without the budget, never
-// towards a job left parked: a grant coreslot gives outside the budget and a
+// towards a job left parked: a grant robosled gives outside the budget and a
 // request that ends before it is admitted each wake that one runner
-// unbudgeted. Only what the pool reads itself, a coreslot it cannot start or
+// unbudgeted. Only what the pool reads itself, a robosled it cannot start or
 // one too old for the flags or the status, latches the gate off until the
 // binary changes.
 package admit
@@ -27,26 +27,26 @@ import (
 // and the runner stopped (Bind returns false), never woken.
 const GiveUp = 360 * time.Minute
 
-// exitUsage is coreslot's exit status for a command line it does not accept:
-// a coreslot older than the flags the gate passes.
+// exitUsage is robosled's exit status for a command line it does not accept:
+// a robosled older than the flags the gate passes.
 const exitUsage = 64
 
 // Latch reasons.
 const (
 	ReasonNotInstalled = "not-installed"
 	ReasonStart        = "start"
-	ReasonTooOld       = "coreslot-too-old"
+	ReasonTooOld       = "robosled-too-old"
 	// ReasonHoldLost is Health's reason while a held runner's hold has ended
 	// before its Unbind.
 	ReasonHoldLost = "hold-lost"
 )
 
-// Grant is the line a request's hold printed when coreslot ran it.
+// Grant is the line a request's hold printed when robosled ran it.
 type Grant struct {
-	// Hold is coreslot's id for the hold (CORESLOT_HOLD).
+	// Hold is robosled's id for the hold (ROBOSLED_HOLD).
 	Hold string
-	// Unbudgeted is non-empty when coreslot ran the hold outside the budget
-	// (CORESLOT_UNBUDGETED); its text is shown, never interpreted.
+	// Unbudgeted is non-empty when robosled ran the hold outside the budget
+	// (ROBOSLED_UNBUDGETED); its text is shown, never interpreted.
 	Unbudgeted string
 }
 
@@ -57,7 +57,7 @@ type Proc interface {
 	Admitted() <-chan Grant
 	// Done yields the child's exit status (-1 when killed by a signal).
 	Done() <-chan int
-	// Withdraw asks a waiting request to give up (SIGINT; coreslot withdraws
+	// Withdraw asks a waiting request to give up (SIGINT; robosled withdraws
 	// and exits 130).
 	Withdraw()
 	// Close closes the hold's stdin; the hold ends.
@@ -66,9 +66,9 @@ type Proc interface {
 
 // Config configures one Gate.
 type Config struct {
-	// Coreslot is the path of the installed coreslot; "" means none was
+	// Robosled is the path of the installed robosled; "" means none was
 	// found, and the gate stays latched.
-	Coreslot string
+	Robosled string
 	// Label is the request's label, <identity>:<class>.
 	Label string
 	// Self is the pool executable, run as `<Self> hold`.
@@ -91,7 +91,7 @@ type Health struct {
 	// Reason is the latch's reason while latched, else "hold-lost" while a
 	// held runner's hold has ended, else "".
 	Reason string `json:"reason,omitempty"`
-	// Parked is the number of runners whose request waits for coreslot.
+	// Parked is the number of runners whose request waits for robosled.
 	Parked int `json:"parked"`
 	// Held is the number of bound runners.
 	Held int `json:"held"`
@@ -110,7 +110,7 @@ type held struct {
 	lost       bool
 }
 
-// Gate makes one coreslot request per runner.
+// Gate makes one robosled request per runner.
 type Gate struct {
 	cfg   Config
 	clock func() time.Time
@@ -129,7 +129,7 @@ type Gate struct {
 	lastUnbg string
 }
 
-// New returns a gate. With no coreslot found it starts latched. With one, it
+// New returns a gate. With no robosled found it starts latched. With one, it
 // first cancels, by id, every ticket of its label that still waits: those of
 // a previous pool, whose runners are gone or parked unseen.
 func New(cfg Config) *Gate {
@@ -150,19 +150,19 @@ func New(cfg Config) *Gate {
 	if g.log == nil {
 		g.log = slog.New(slog.DiscardHandler)
 	}
-	if cfg.Coreslot == "" {
+	if cfg.Robosled == "" {
 		g.latched, g.reason = true, ReasonNotInstalled
 		close(g.wake)
-		g.log.Warn("coreslot is not installed; runners start without the memory budget")
+		g.log.Warn("robosled is not installed; runners start without the memory budget")
 		return g
 	}
 	g.sweep(context.Background())
 	return g
 }
 
-// args is the request's command line after the coreslot path: --age is the
+// args is the request's command line after the robosled path: --age is the
 // time since the job was queued at GitHub, so the request takes its place in
-// coreslot's arrival order; none for a zero queued.
+// robosled's arrival order; none for a zero queued.
 func (g *Gate) args(queued time.Time) []string {
 	a := []string{"run", "--restart=no", "--label", g.cfg.Label}
 	if g.cfg.Size != nil {
@@ -174,7 +174,7 @@ func (g *Gate) args(queued time.Time) []string {
 	return append(a, "--", g.cfg.Self, "hold")
 }
 
-// Bind waits, beside a parked runner, until coreslot admits it, and reports
+// Bind waits, beside a parked runner, until robosled admits it, and reports
 // whether to wake it: true once admitted, and on every path that fails open
 // (the gate latched, the request could not start or ended before it was
 // admitted) and on Stop. ctx is the runner's own: when it ends, or after
@@ -187,7 +187,7 @@ func (g *Gate) Bind(ctx context.Context, runner string, queued time.Time) bool {
 	if stopped || !g.Budgeted() {
 		return ctx.Err() == nil
 	}
-	p, err := g.cfg.Start(g.cfg.Coreslot, g.args(queued))
+	p, err := g.cfg.Start(g.cfg.Robosled, g.args(queued))
 	if err != nil {
 		reason := ReasonStart
 		if errors.Is(err, os.ErrNotExist) {
@@ -218,7 +218,7 @@ func (g *Gate) Bind(ctx context.Context, runner string, queued time.Time) bool {
 		g.abandon(p)
 		return ctx.Err() == nil
 	case <-g.after(GiveUp):
-		g.log.Warn("coreslot did not admit the runner within 6 hours; withdrawing its request", slog.String("runner", runner))
+		g.log.Warn("robosled did not admit the runner within 6 hours; withdrawing its request", slog.String("runner", runner))
 		g.abandon(p)
 		return false
 	}
@@ -240,9 +240,9 @@ func (g *Gate) admitted(ctx context.Context, runner string, p Proc, grant Grant)
 	}
 	g.mu.Unlock()
 	if grant.Unbudgeted != "" {
-		g.log.Warn("coreslot ran the hold without the budget", slog.String("runner", runner), slog.String("unbudgeted", grant.Unbudgeted))
+		g.log.Warn("robosled ran the hold without the budget", slog.String("runner", runner), slog.String("unbudgeted", grant.Unbudgeted))
 	} else {
-		g.log.Info("coreslot admitted the runner", slog.String("runner", runner), slog.String("hold", grant.Hold))
+		g.log.Info("robosled admitted the runner", slog.String("runner", runner), slog.String("hold", grant.Hold))
 	}
 	go g.watch(runner, h)
 	return true
@@ -253,11 +253,11 @@ func (g *Gate) admitted(ctx context.Context, runner string, p Proc, grant Grant)
 // ticket) wakes this runner without the budget. Either way it is woken.
 func (g *Gate) endedFirst(runner string, status int) bool {
 	if status == exitUsage {
-		g.latch(ReasonTooOld, fmt.Errorf("coreslot exited %d: it does not accept the flags the pool passes", status))
+		g.latch(ReasonTooOld, fmt.Errorf("robosled exited %d: it does not accept the flags the pool passes", status))
 		return true
 	}
 	reason := fmt.Sprintf("exit %d", status)
-	g.log.Warn("the coreslot request ended before it was admitted; waking the runner without the budget",
+	g.log.Warn("the robosled request ended before it was admitted; waking the runner without the budget",
 		slog.String("runner", runner), slog.String("reason", reason))
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -267,7 +267,7 @@ func (g *Gate) endedFirst(runner string, status int) bool {
 }
 
 // abandon withdraws a request nobody waits for any more, and closes the hold
-// if coreslot admits it anyway.
+// if robosled admits it anyway.
 func (g *Gate) abandon(p Proc) {
 	p.Withdraw()
 	go func() {
@@ -299,27 +299,27 @@ func (g *Gate) watch(runner string, h *held) {
 
 // latch sets the unbudgeted latch with the binary's stat as it is now.
 func (g *Gate) latch(reason string, err error) {
-	fi, _ := os.Stat(g.cfg.Coreslot)
+	fi, _ := os.Stat(g.cfg.Robosled)
 	g.mu.Lock()
 	if !g.stopped && !g.latched {
 		close(g.wake)
 	}
 	g.latched, g.reason, g.binary = true, reason, fi
 	g.mu.Unlock()
-	g.log.Error("coreslot is off: jobs run without its memory budget until the coreslot binary changes",
+	g.log.Error("robosled is off: jobs run without its memory budget until the robosled binary changes",
 		slog.String("reason", reason), slog.String("error", err.Error()))
 }
 
-// Budgeted reports whether runners park for coreslot. While latched it checks
+// Budgeted reports whether runners park for robosled. While latched it checks
 // the binary's stat (device, inode, size, mtime) and clears the latch when it
-// changed. With no coreslot found it never clears.
+// changed. With no robosled found it never clears.
 func (g *Gate) Budgeted() bool {
 	g.mu.Lock()
 	if !g.latched {
 		g.mu.Unlock()
 		return true
 	}
-	path, before := g.cfg.Coreslot, g.binary
+	path, before := g.cfg.Robosled, g.binary
 	g.mu.Unlock()
 	if path == "" {
 		return false
@@ -334,7 +334,7 @@ func (g *Gate) Budgeted() bool {
 		if !g.stopped {
 			g.wake = make(chan struct{})
 		}
-		g.log.Info("coreslot changed; runners park for the memory budget again")
+		g.log.Info("robosled changed; runners park for the memory budget again")
 	}
 	g.mu.Unlock()
 	return true

@@ -225,9 +225,15 @@ unit_path() {
 # /dev/kvm, limactl and QEMU. It only warns: without them the pool installs and
 # serves its container jobs as before, and reports the class as not served.
 check_docker_class() {
-  local missing=0
-  if [ ! -e "$ROOT/dev/kvm" ] || [ ! -r "$ROOT/dev/kvm" ] || [ ! -w "$ROOT/dev/kvm" ]; then
+  local missing=0 PATH="$UNIT_PATH"
+  if [ -n "$ROOT" ] && [ -n "${SHUNTMAN_INSTALL_TOOL_PATH:-}" ]; then
+    PATH="$SHUNTMAN_INSTALL_TOOL_PATH"
+  fi
+  if [ ! -e "$ROOT/dev/kvm" ]; then
     warn "docker class not served here: /dev/kvm is missing (enable virtualisation, and for WSL2 nested virtualisation)"
+    missing=1
+  elif [ ! -r "$ROOT/dev/kvm" ] || [ ! -w "$ROOT/dev/kvm" ]; then
+    warn "docker class not served here: /dev/kvm needs read and write access; check the kvm group for service user $ME"
     missing=1
   fi
   if ! command -v limactl > /dev/null 2>&1; then

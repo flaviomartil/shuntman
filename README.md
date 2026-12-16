@@ -96,7 +96,7 @@ git checkout "$(gh release view --json tagName --jq .tagName)" && ./install.sh
 - Linux jobs only, in each machine's architecture (arm64 on Apple silicon, usually amd64 on Linux
   and WSL2). In a repository served by both, a job runs on either, unless the marker lists one `arch`
   or the job's `route` step names one.
-- The docker class runs on macOS, and on Linux and WSL2 hosts with `/dev/kvm` (plus Lima and
+- The docker class runs on macOS. Support is new and untested on real Linux and WSL2 hosts with `/dev/kvm` (plus Lima and
   QEMU; macOS uses Lima's `vz`). A Linux or WSL2 host without `/dev/kvm` reports the class as not
   served here.
 - Private repositories of a personal account only. A public repository is refused.
@@ -490,17 +490,17 @@ takes effect without a restart; a lowered cap stops no running job. `shuntman st
 the last valid cap staying in force, and reported (`config invalid`); the runbook has
 [the details](docs/runbook.md#limiting-concurrent-jobs). Nothing writes the file for you.
 
-[coreslot](https://github.com/core-slot/coreslot) is a separate, optional memory guard for macOS
+[robosled](https://github.com/robosled/robosled) is a separate, optional memory guard for macOS
 (Linux experimental); the pool runs without it, and finds it on any OS. The pool has run with it on
-macOS only. Where coreslot is installed
-([runbook](docs/runbook.md#coreslot)), each job's runner takes its job at once and
-parks before the first step until coreslot admits its memory; `shuntman status` shows the parked runners
-(`coreslot: parked 1, held 0`). That needs a coreslot whose `coreslot run` accepts `--age`; with an
-older one the pool runs as it does without coreslot, and `shuntman status` says so under each class:
-`coreslot: off, jobs run without the memory budget: the installed coreslot is too old for the budget (coreslot-too-old)`.
-coreslot 0.19.0 and later also report `mem.admits_mib`, which caps the free slots the heartbeat
+macOS only. Where robosled is installed
+([runbook](docs/runbook.md#robosled)), each job's runner takes its job at once and
+parks before the first step until robosled admits its memory; `shuntman status` shows the parked runners
+(`robosled: parked 1, held 0`). That needs a robosled whose `robosled run` accepts `--age`; with an
+older one the pool runs as it does without robosled, and `shuntman status` says so under each class:
+`robosled: off, jobs run without the memory budget: the installed robosled is too old for the budget (robosled-too-old)`.
+robosled also reports `mem.admits_mib`, which caps the free slots the heartbeat
 reports; without it the heartbeat reports the pool's own free slots.
-Without coreslot the jobs run at once.
+Without robosled the jobs run at once.
 
 
 ## Status
@@ -513,6 +513,7 @@ on macOS 27, on `linux_amd64` and `linux_arm64` on bare Ubuntu 24.04 with Docker
 `linux_amd64` under WSL2, with Docker Engine and with Docker Desktop's WSL backend; CI runs
 `linux_amd64` as a service on `ubuntu-24.04`; `darwin_amd64` is untested
 ([Requirements](#requirements)).
+The same binaries are on PyPI: `uvx shuntman version` runs one, `pipx install shuntman` puts it on your `PATH`; the pool itself is installed by `install.sh`.
 
 Supported upstream: `actions/scaleset v0.5.0`, pinned exactly.
 

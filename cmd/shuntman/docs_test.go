@@ -56,13 +56,13 @@ func TestDocsQuoteStatusOutput(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		file, goos string
-		snap       supervisor.Snapshot
+		file string
+		snap supervisor.Snapshot
 	}{
-		{"README.md", "darwin", quickstart},
-		{"README.md", "darwin", starting},
-		{filepath.Join("docs", "runbook.md"), "darwin", hosted},
-		{filepath.Join("docs", "docker-class.md"), "linux", linux},
+		{"README.md", quickstart},
+		{"README.md", starting},
+		{filepath.Join("docs", "runbook.md"), hosted},
+		{filepath.Join("docs", "docker-class.md"), linux},
 	} {
 		doc, err := os.ReadFile(filepath.Join("..", "..", c.file))
 		if err != nil {
@@ -70,7 +70,7 @@ func TestDocsQuoteStatusOutput(t *testing.T) {
 		}
 		// A block inside a list item is indented with the item; compare
 		// with that indent removed too.
-		want := formatStatus(c.snap, c.goos)
+		want := formatStatus(c.snap)
 		if !strings.Contains(string(doc), want) && !strings.Contains(dedent(string(doc)), want) {
 			t.Errorf("%s does not quote what shuntman status prints:\n%s", c.file, want)
 		}

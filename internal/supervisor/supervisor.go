@@ -272,12 +272,12 @@ type Deps struct {
 	VM *vm.Backend
 	// StateDir keeps the pool's state across runs: the docker bases' keys.
 	StateDir string
-	// Coreslot is the installed coreslot's path, "" when none was found;
+	// Robosled is the installed robosled's path, "" when none was found;
 	// Self is the pool's executable, which a request runs as `<Self> hold`.
-	// Each docker VM waits for coreslot to admit its room before it starts
-	// (internal/admit); without coreslot it starts at once.
-	Coreslot, Self string
-	// AdmitStart starts one coreslot request (admit.StartProc, the default).
+	// Each docker VM waits for robosled to admit its room before it starts
+	// (internal/admit); without robosled it starts at once.
+	Robosled, Self string
+	// AdmitStart starts one robosled request (admit.StartProc, the default).
 	AdmitStart func(path string, args []string) (admit.Proc, error)
 }
 
@@ -336,9 +336,9 @@ type ProjectHealth struct {
 	// Stuck is the jobs the queued-job watch reports (queued.go); absent
 	// when there are none.
 	Stuck []StuckJob `json:"stuck,omitempty"`
-	// Coreslot is the entry's coreslot gate (internal/admit); absent on the
-	// container class without coreslot, and before the class is set up.
-	Coreslot *admit.Health `json:"coreslot,omitempty"`
+	// Robosled is the entry's robosled gate (internal/admit); absent on the
+	// container class without robosled, and before the class is set up.
+	Robosled *admit.Health `json:"robosled,omitempty"`
 }
 
 // JobsHealth is the machine-wide cap on jobs, container jobs and docker VMs
@@ -385,7 +385,7 @@ type Supervisor struct {
 	configInvalid bool
 	// hostMem is the Mac's physical memory in bytes, 0 when unknown (Deps.HostMem).
 	hostMem int64
-	// admitsMiB is coreslot's last mem.admits_mib, read at admitsAt; zero
+	// admitsMiB is robosled's last mem.admits_mib, read at admitsAt; zero
 	// admitsAt for none (readAdmits).
 	admitsMiB int64
 	admitsAt  time.Time
@@ -602,7 +602,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	start(func() { s.capacities(life) })
 	start(func() { s.releases(life, arch) })
 	start(func() { s.caffeinate(life) })
-	if s.deps.Coreslot != "" {
+	if s.deps.Robosled != "" {
 		start(func() { s.readAdmits(life) })
 	}
 

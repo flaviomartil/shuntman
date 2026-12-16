@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
       - name: Install analysis tools
@@ -92,7 +92,7 @@ jobs:
         run: go test -run '^TestDocs' ./...
       - name: actionlint
         run: actionlint
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: v2.18.2
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
       - name: Docker
@@ -158,6 +158,13 @@ jobs:
             exit 1
           fi
           if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            if ! command -v setfacl >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y acl
+            fi
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          fi
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
             echo "::error::/dev/kvm exists but is not readable/writable; QEMU will fail to open it"
             exit 1
           fi
@@ -175,9 +182,13 @@ jobs:
         run: go test -tags lima -count=1 -timeout 20m -v ./internal/vm/
 
   deny-list:
-    # Secrets are not exposed to fork pull requests, so a fork PR skips this
-    # job and the push run after the merge covers it.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # Secrets are not exposed to fork pull requests, nor to runs Dependabot
+    # triggers (its PRs and the pushes to its branches), so those skip this job
+    # and the push run after the merge covers them.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -50,7 +50,7 @@ var errBuilding = errors.New("docker class: the base is being built")
 // class's QEMU VMs need: also no fault, and reported as not served here.
 var (
 	errNotInstalled = errors.New("docker class: limactl not found")
-	errNoKVM        = errors.New("docker class: /dev/kvm is not available")
+	errNoKVM        = errors.New("docker class: /dev/kvm or QEMU is not available")
 )
 
 // dockerKey is the suffix of a docker-class project's key in s.projects.
@@ -258,11 +258,11 @@ func (pr *project) startVM(ctx context.Context, name, jit string, park bool) err
 	return err
 }
 
-// parkedVMMiB is what a booted, parked docker VM holds already: coreslot's
+// parkedVMMiB is what a booted, parked docker VM holds already: robosled's
 // measured headroom counts it, so a request asks the VM's memory less it.
 const parkedVMMiB = 1151
 
-// newGate is the project's coreslot gate: a parked runner's request, for a
+// newGate is the project's robosled gate: a parked runner's request, for a
 // container's share labelled <identity>:container, or for the VM's memory
 // less what the parked VM holds, rounded down to 256 MiB, labelled
 // <identity>:docker-vm (internal/admit).
@@ -275,7 +275,7 @@ func (pr *project) newGate() *admit.Gate {
 		label, size = pr.identity+":docker-vm", func() []string { return []string{"--mem", fmt.Sprintf("%dM", vmMiB)} }
 	}
 	return admit.New(admit.Config{
-		Coreslot: s.deps.Coreslot,
+		Robosled: s.deps.Robosled,
 		Label:    label,
 		Self:     s.deps.Self,
 		Size:     size,

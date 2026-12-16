@@ -734,7 +734,7 @@ func TestDockerClassWithoutKVM(t *testing.T) {
 	logs := h.logs.String()
 	var lines []string
 	for line := range strings.Lines(logs) {
-		if strings.Contains(line, "not served here: /dev/kvm is not available") {
+		if strings.Contains(line, "not served here: /dev/kvm or QEMU is not available") {
 			lines = append(lines, line)
 		}
 	}
@@ -1107,22 +1107,22 @@ func TestAFailedBootWithAnUndeletableCloneStopsTheDockerClass(t *testing.T) {
 	}
 }
 
-// ---- the coreslot gate ----
+// ---- the robosled gate ----
 
-// coreslotOf is the docker class's coreslot health, failing the test when
+// robosledOf is the docker class's robosled health, failing the test when
 // the entry has none.
-func (h *harness) coreslotOf(repo string) admit.Health {
+func (h *harness) robosledOf(repo string) admit.Health {
 	h.t.Helper()
 	p, ok := h.dockerHealth(repo)
-	if !ok || p.Coreslot == nil {
-		h.t.Fatalf("no coreslot health on %s's docker entry: %+v", repo, p)
+	if !ok || p.Robosled == nil {
+		h.t.Fatalf("no robosled health on %s's docker entry: %+v", repo, p)
 	}
-	return *p.Coreslot
+	return *p.Robosled
 }
 
-// withCoreslot makes Deps.Coreslot a script whose `status --json` prints
+// withRobosled makes Deps.Robosled a script whose `status --json` prints
 // status, which the returned set replaces; its requests stay the fake's.
-func (h *harness) withCoreslot(status string) (set func(string)) {
+func (h *harness) withRobosled(status string) (set func(string)) {
 	dir := h.t.TempDir()
 	set = func(st string) {
 		if err := os.WriteFile(dir+"/new", []byte(st), 0o644); err != nil {
@@ -1133,33 +1133,33 @@ func (h *harness) withCoreslot(status string) (set func(string)) {
 		}
 	}
 	set(status)
-	h.coreslotPath = dir + "/coreslot"
-	if err := os.WriteFile(h.coreslotPath, []byte("#!/bin/sh\n[ \"$1\" = status ] && cat "+dir+"/status.json\n"), 0o755); err != nil {
+	h.robosledPath = dir + "/robosled"
+	if err := os.WriteFile(h.robosledPath, []byte("#!/bin/sh\n[ \"$1\" = status ] && cat "+dir+"/status.json\n"), 0o755); err != nil {
 		h.t.Fatal(err)
 	}
-	h.coreslot.AutoAdmit = false
+	h.robosled.AutoAdmit = false
 	return set
 }
 
 const roomy = `{"mem":{"admits_mib":100000},"tickets":[]}`
 
-// gatedHarness serves alpha with the docker class and a coreslot that admits
+// gatedHarness serves alpha with the docker class and a robosled that admits
 // nothing by itself.
 func gatedHarness(t *testing.T, vms int) *harness {
 	h := newHarness(t, 2, 10, "alpha")
 	h.withDocker("alpha")
 	h.settings = &fakeSettings{vms: vms}
-	h.withCoreslot(roomy)
+	h.withRobosled(roomy)
 	h.start()
 	h.eventually("alpha's docker class healthy", func() bool { return h.dockerHealthy(alphaRepo) })
 	return h
 }
 
-// containerGated serves alpha's container class with a coreslot that admits
+// containerGated serves alpha's container class with a robosled that admits
 // nothing by itself; set replaces its status.
 func containerGated(t *testing.T, factor time.Duration) (h *harness, set func(string)) {
 	h = newHarness(t, 2, factor, "alpha")
-	set = h.withCoreslot(roomy)
+	set = h.withRobosled(roomy)
 	h.start()
 	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
 	return h, set
@@ -1171,7 +1171,7 @@ func containerGated(t *testing.T, factor time.Duration) (h *harness, set func(st
 func TestDockerVMParksUntilAdmitted(t *testing.T) {
 	h := gatedHarness(t, 1)
 	h.actions.Assign(alphaDockerSet, 1)
-	req := h.coreslot.next(t)
+	req := h.robosled.next(t)
 	head, tail := []string{"run", "--restart=no", "--label", "alpha:docker-vm", "--mem", "4864M", "--age"}, []string{"--", "/opt/example/bin/shuntman", "hold"}
 	if len(req.args) != 11 || !slices.Equal(req.args[:7], head) || !slices.Equal(req.args[8:], tail) {
 		t.Fatalf("request %q", req.args)
@@ -1181,15 +1181,15 @@ func TestDockerVMParksUntilAdmitted(t *testing.T) {
 	if in := h.lima.input("shell " + job + " -- sudo -u runner -H /opt/shuntman/entrypoint.sh"); !strings.HasSuffix(in, "\npark\n") {
 		t.Fatalf("stdin %q, want the park line", in)
 	}
-	if c := h.coreslotOf(alphaRepo); c.State != "parked" || c.Parked != 1 || h.lima.count("shell "+job+" -- sudo -u runner -H /opt/shuntman/park.sh --wake") != 0 {
-		t.Fatalf("coreslot health %+v, calls %v", c, h.lima.all())
+	if c := h.robosledOf(alphaRepo); c.State != "parked" || c.Parked != 1 || h.lima.count("shell "+job+" -- sudo -u runner -H /opt/shuntman/park.sh --wake") != 0 {
+		t.Fatalf("robosled health %+v, calls %v", c, h.lima.all())
 	}
 	req.admit(admit.Grant{Hold: "h-1"})
 	h.eventually("the VM woken", func() bool {
 		return h.lima.count("shell "+job+" -- sudo -u runner -H /opt/shuntman/park.sh --wake") == 1
 	})
-	if c := h.coreslotOf(alphaRepo); c.State != "held" || c.Held != 1 {
-		t.Fatalf("coreslot health %+v once admitted", c)
+	if c := h.robosledOf(alphaRepo); c.State != "held" || c.Held != 1 {
+		t.Fatalf("robosled health %+v once admitted", c)
 	}
 }
 
@@ -1199,7 +1199,7 @@ func TestAssignedJobCarriesItsQueueTime(t *testing.T) {
 	h, _ := containerGated(t, 10)
 	h.actions.Now = func() time.Time { return h.clock.Now().Add(-90 * time.Second) }
 	h.actions.Assign(alphaSet, 1)
-	args := h.coreslot.next(t).args
+	args := h.robosled.next(t).args
 	i := slices.Index(args, "--age")
 	if i < 0 || slices.Contains(args, "--timeout") {
 		t.Fatalf("request %q", args)
@@ -1209,12 +1209,12 @@ func TestAssignedJobCarriesItsQueueTime(t *testing.T) {
 	}
 }
 
-// The container class with coreslot parks its runner, labelled, and the
+// The container class with robosled parks its runner, labelled, and the
 // admission wakes it; the job keeps its hold until the container exits.
 func TestAdmissionWakesTheRunner(t *testing.T) {
 	h, _ := containerGated(t, 10)
 	h.actions.Assign(alphaSet, 1)
-	req := h.coreslot.next(t)
+	req := h.robosled.next(t)
 	img := h.imageOf("alpha")
 	h.eventually("a parked runner", func() bool { return len(h.docker.runners(img)) == 1 })
 	r := h.docker.runners(img)[0]
@@ -1237,16 +1237,16 @@ func TestAdmissionWakesTheRunner(t *testing.T) {
 func TestFailOpenWakesParkedRunners(t *testing.T) {
 	h, _ := containerGated(t, 10)
 	h.actions.Assign(alphaSet, 1)
-	h.coreslot.next(t).end(70)
+	h.robosled.next(t).end(70)
 	h.eventually("woken, unbudgeted", func() bool {
 		p, _ := h.health(alphaRepo)
-		return len(h.docker.execed()) == 1 && p.Coreslot.Unbudgeted == 1
+		return len(h.docker.execed()) == 1 && p.Robosled.Unbudgeted == 1
 	})
 	h.actions.Assign(alphaSet, 1)
-	h.coreslot.next(t).end(64)
+	h.robosled.next(t).end(64)
 	h.eventually("woken, latched", func() bool {
 		p, _ := h.health(alphaRepo)
-		return len(h.docker.execed()) == 2 && p.Coreslot.State == "unbudgeted"
+		return len(h.docker.execed()) == 2 && p.Robosled.State == "unbudgeted"
 	})
 }
 
@@ -1255,7 +1255,7 @@ func TestFailOpenWakesParkedRunners(t *testing.T) {
 func TestStopWakesAndReleases(t *testing.T) {
 	h, _ := containerGated(t, 10)
 	h.actions.Assign(alphaSet, 2)
-	running, parked := h.coreslot.next(t), h.coreslot.next(t)
+	running, parked := h.robosled.next(t), h.robosled.next(t)
 	running.admit(admit.Grant{Hold: "h-1"})
 	h.eventually("one woken", func() bool { return len(h.docker.execed()) == 1 })
 	r := strings.Fields(h.docker.execed()[0])[0]
@@ -1293,8 +1293,8 @@ func TestRestartWakesOnlyParkedSurvivors(t *testing.T) {
 	}
 }
 
-// With coreslot the free slots are no more than its admits_mib holds jobs.
-func TestFreeWithCoreslot(t *testing.T) {
+// With robosled the free slots are no more than its admits_mib holds jobs.
+func TestFreeWithRobosled(t *testing.T) {
 	h, set := containerGated(t, 10)
 	set(fmt.Sprintf(`{"mem":{"admits_mib":%d}}`, h.sup.memoryPerJob()>>20+1))
 	h.eventually("one job's room", func() bool { return h.sup.Snapshot().Free == 1 })
@@ -1314,13 +1314,13 @@ func TestAdmitsReadFailureDoesNotLatch(t *testing.T) {
 		t.Fatalf("free %d within 60 s of the last read, want 0", f)
 	}
 	h.eventually("standalone", func() bool { return h.sup.Snapshot().Free == 2 })
-	if p, _ := h.health(alphaRepo); p.Coreslot.State == "unbudgeted" {
-		t.Fatalf("latched: %+v", *p.Coreslot)
+	if p, _ := h.health(alphaRepo); p.Robosled.State == "unbudgeted" {
+		t.Fatalf("latched: %+v", *p.Robosled)
 	}
 }
 
-// Without coreslot the container class has no gate: no request, no park, no
-// warning, no coreslot health.
+// Without robosled the container class has no gate: no request, no park, no
+// warning, no robosled health.
 func TestStandaloneHasNoContainerGate(t *testing.T) {
 	h := newHarness(t, 2, 10, "alpha")
 	h.start()
@@ -1330,25 +1330,25 @@ func TestStandaloneHasNoContainerGate(t *testing.T) {
 	h.eventually("a container runner", func() bool { return len(h.docker.runners(img)) == 1 })
 	r := h.docker.runners(img)[0]
 	p, _ := h.health(alphaRepo)
-	if h.coreslot.requests() != 0 || h.docker.labelsOf(r)[runner.LabelPark] != "" || h.logged("coreslot") || p.Coreslot != nil {
-		t.Fatalf("requests %d, labels %v, coreslot health %v", h.coreslot.requests(), h.docker.labelsOf(r), p.Coreslot)
+	if h.robosled.requests() != 0 || h.docker.labelsOf(r)[runner.LabelPark] != "" || h.logged("robosled") || p.Robosled != nil {
+		t.Fatalf("requests %d, labels %v, robosled health %v", h.robosled.requests(), h.docker.labelsOf(r), p.Robosled)
 	}
 }
 
-// A Mac without coreslot launches the docker class's VM within the message's
+// A Mac without robosled launches the docker class's VM within the message's
 // handling, with no request, and the health says why.
-func TestNoCoreslotLaunchesAtOnce(t *testing.T) {
+func TestNoRobosledLaunchesAtOnce(t *testing.T) {
 	h := newHarness(t, 2, 10, "alpha")
 	h.withDocker("alpha")
 	h.start()
 	h.eventually("alpha's docker class healthy", func() bool { return h.dockerHealthy(alphaRepo) })
-	if c := h.coreslotOf(alphaRepo); c.State != "unbudgeted" || c.Reason != admit.ReasonNotInstalled {
-		t.Fatalf("coreslot health %+v without coreslot", c)
+	if c := h.robosledOf(alphaRepo); c.State != "unbudgeted" || c.Reason != admit.ReasonNotInstalled {
+		t.Fatalf("robosled health %+v without robosled", c)
 	}
 	h.actions.Assign(alphaDockerSet, 1)
 	h.eventually("the VM runs", func() bool { return len(h.lima.running()) == 1 })
 	job := testJobName(h.lima.running()[0])
-	if in := h.lima.input("shell " + job + " -- sudo -u runner -H /opt/shuntman/entrypoint.sh"); strings.Contains(in, "park") || h.coreslot.requests() != 0 {
-		t.Fatalf("stdin %q, %d requests without coreslot", in, h.coreslot.requests())
+	if in := h.lima.input("shell " + job + " -- sudo -u runner -H /opt/shuntman/entrypoint.sh"); strings.Contains(in, "park") || h.robosled.requests() != 0 {
+		t.Fatalf("stdin %q, %d requests without robosled", in, h.robosled.requests())
 	}
 }

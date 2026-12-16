@@ -46,7 +46,7 @@ commands:
   forget         delete this machine's heartbeat variable from every repository
   version        print the version and the commit
   print-defaults print the built-in defaults as JSON
-  hold           (internal) wait as a coreslot request's command
+  hold           (internal) wait as a robosled request's command
 `
 
 // pool is the supervisor as run needs it. *supervisor.Supervisor satisfies it.

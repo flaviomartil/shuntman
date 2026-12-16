@@ -402,10 +402,10 @@ project, `<identity>-docker`, whose jobs each run in a throwaway Lima VM with a 
 What you see and do:
 
 - **Install Lima** on every host that should take such jobs. On a Mac: `brew install lima`. On Linux and
-  WSL2: install Lima and QEMU, and make sure the host exposes `/dev/kvm` (nested virtualisation on in the
+  WSL2 (new and untested on real hosts): install Lima and QEMU, and make sure the host exposes `/dev/kvm` (nested virtualisation on in the
   Windows VM for WSL2). A host without them takes no docker jobs and registers no `<identity>-docker` scale
   set; that is no fault. Its entry stays healthy with `"not_installed": true` (`shuntman status`: `not
-  installed (no limactl)`, or `not served here: /dev/kvm is not available`), and the repository's container
+  installed (no limactl)`, or `not served here: /dev/kvm or QEMU is not available`), and the repository's container
   jobs are served as ever. Install Lima later and the next discovery pass serves the class; a host that
   gains /dev/kvm needs a pool restart. The installer prints what is missing for the class on Linux and
   WSL2, but does not make it a requirement.
@@ -426,92 +426,92 @@ What you see and do:
   the VM by hand, then restart the pool.
 - **Rebuilding the base by hand:** delete
   `~/Library/Application Support/shuntman/docker-base-<identity>.key` on macOS; the next discovery pass (or a
-  restart) builds it again. On Linux the key is at `~/.local/share/shuntman/docker-base-<identity>.key`;
+  restart) builds it again. On Linux and WSL2 the key is at `~/.local/share/shuntman/docker-base-<identity>.key`.
 - **After the block is removed** the pool stops the class but keeps its base (about 10 GiB) and its key
   file. To reclaim them: `limactl unprotect shuntman-docker-base-main-<identity>`, `limactl delete
   shuntman-docker-base-main-<identity>`, and delete `docker-base-<identity>.key`.
-- **coreslot:** where a coreslot [new enough](#coreslot) is installed, each VM is cloned and booted as
-  soon as GitHub assigns the job, and parks before the job's first step until coreslot admits it;
-  `shuntman status` adds a `coreslot:` line under the class (see [coreslot](#coreslot)). A base build takes
-  its VM slot without asking coreslot.
+- **robosled:** where a robosled [new enough](#robosled) is installed, each VM is cloned and booted as
+  soon as GitHub assigns the job, and parks before the job's first step until robosled admits it;
+  `shuntman status` adds a `robosled:` line under the class (see [robosled](#robosled)). A base build takes
+  its VM slot without asking robosled.
 
-## coreslot
+## robosled
 
-coreslot admits work on a Mac by its memory. When it is installed, each job's runner takes its job at
-once and then **parks** before the job's first step until coreslot admits the job's memory: a
+Robosled (formerly coreslot) admits work on a Mac by its memory. When it is installed, each job's runner takes its job at
+once and then **parks** before the job's first step until robosled admits the job's memory: a
 container's share for the container class, the VM's memory for the
 [docker class](#the-docker-class).
 
-Parking needs a coreslot whose `coreslot run` accepts `--age`. With an older coreslot the pool runs as
-it does without coreslot: the first request that coreslot rejects turns the budget off and wakes any
-job parked until then, no job waits for coreslot after it, and `shuntman status` shows, under each
-class, `coreslot: off, jobs run without the memory budget: the installed coreslot is too old for the
-budget (coreslot-too-old)`. Capping the free slots needs `mem.admits_mib` in `coreslot status --json`,
-which coreslot 0.19.0 and later report (see **The free slots** below). Replacing the coreslot
+Parking needs a robosled whose `robosled run` accepts `--age`. With an older robosled the pool runs as
+it does without robosled: the first request that robosled rejects turns the budget off and wakes any
+job parked until then, no job waits for robosled after it, and `shuntman status` shows, under each
+class, `robosled: off, jobs run without the memory budget: the installed robosled is too old for the
+budget (robosled-too-old)`. Capping the free slots needs `mem.admits_mib` in `robosled status --json`,
+which robosled reports (see **The free slots** below). Replacing the robosled
 binary at the path the pool found at start with one new enough turns the budget on without a
-restart; a coreslot installed at another path needs one (see **Where the pool looks** and
+restart; a robosled installed at another path needs one (see **Where the pool looks** and
 **Unbudgeted** below).
 
-- **Where the pool looks.** Once, at start, in this order: `~/.local/bin/coreslot`,
-  `/opt/homebrew/bin/coreslot`, `/usr/local/bin/coreslot`, then the launchd agent's `PATH`. The pool
-  runs the installed coreslot and carries no copy of it. A Mac where none was found at start runs as
-  before, without the budget and without parking, until the pool restarts: after installing coreslot,
+- **Where the pool looks.** Once, at start, in this order: `~/.local/bin/robosled`,
+  `/opt/homebrew/bin/robosled`, `/usr/local/bin/robosled`, then the launchd agent's `PATH`. The pool
+  runs the installed robosled and carries no copy of it. A Mac where none was found at start runs as
+  before, without the budget and without parking, until the pool restarts: after installing robosled,
   restart the pool once no job runs (`launchctl kickstart -k gui/$(id -u)/io.github.shuntman`). An
-  upgraded coreslot needs no restart.
+  upgraded robosled needs no restart.
 - **The park.** The pool launches the runner at once, with a job-started hook from its read-only runner
   mount, `park.sh`, that waits for a marker file. Beside it the pool runs
-  `coreslot run --restart=no --label <label> --mem <size> --age <ms since GitHub queued the job> -- <pool> hold`,
-  with the label `<identity>:container` or `<identity>:docker-vm` (`coreslot status` lists it), and the
+  `robosled run --restart=no --label <label> --mem <size> --age <ms since GitHub queued the job> -- <pool> hold`,
+  with the label `<identity>:container` or `<identity>:docker-vm` (`robosled status` lists it), and the
   size a container's memory share, or the VM's memory less the 1151 MiB a booted, parked VM already
-  holds, rounded down to 256 MiB (a 6 GiB VM asks `4864M`). `--age` keeps the job's place in coreslot's
+  holds, rounded down to 256 MiB (a 6 GiB VM asks `4864M`). `--age` keeps the job's place in robosled's
   order. While it waits the job shows as in progress at GitHub, its first step not started, and
-  `shuntman status` shows `coreslot: parked 1, held 0`.
-- **The wake.** Once coreslot admits the job, the pool writes the marker from the host: a Docker exec
+  `shuntman status` shows `robosled: parked 1, held 0`.
+- **The wake.** Once robosled admits the job, the pool writes the marker from the host: a Docker exec
   of `park.sh --wake` in the container, or `limactl shell <vm> -- sudo -u runner -H park.sh --wake`.
   Each call has a 10-second timeout and its output is discarded. A failed call is retried every 5
   seconds; after 2 minutes of failures the pool logs it and stops the runner (removes the container or
   deletes the VM), so the job fails visibly instead of holding its room. A removal that fails is
-  retried every 5 seconds until it succeeds or the pool drains; the slot and the coreslot request are
+  retried every 5 seconds until it succeeds or the pool drains; the slot and the robosled request are
   released either way. `shuntman hold` keeps the room until the runner exits.
-- **What ends a park.** The admission; `coreslot start <id>` (a forced start) or `coreslot cancel <id>`,
+- **What ends a park.** The admission; `robosled start <id>` (a forced start) or `robosled cancel <id>`,
   which wakes the runner without the budget; the run cancelled on GitHub, which ends the runner after
   the job's `cancel-timeout-minutes` (default 5) and withdraws its request; or 6 hours parked, after
   which the pool withdraws the request and stops the runner, never waking it. GitHub's `timeout-minutes`
   counts the parked time but does not end the park.
 - **Unbudgeted.** A runner is woken without the budget, and the rest stays as it is, when the request
-  ended before it was admitted (`exit 70`, `exit 75` for a cancelled ticket) or coreslot granted it
-  outside the budget; `shuntman status` shows `coreslot: parked 0, held 1, unbudgeted 1 (exit 75)`. Three
-  causes turn the budget off for the whole class and wake every parked runner: no coreslot found or the
-  found one could not be run (`not-installed`), any other failure to start it (`start`), and a coreslot
-  that rejects these flags (`coreslot-too-old`). Runners then start unparked, as without
-  coreslot; `shuntman status` shows `coreslot: off, jobs run without the memory budget:` with the cause in
+  ended before it was admitted (`exit 70`, `exit 75` for a cancelled ticket) or robosled granted it
+  outside the budget; `shuntman status` shows `robosled: parked 0, held 1, unbudgeted 1 (exit 75)`. Three
+  causes turn the budget off for the whole class and wake every parked runner: no robosled found or the
+  found one could not be run (`not-installed`), any other failure to start it (`start`), and a robosled
+  that rejects these flags (`robosled-too-old`). Runners then start unparked, as without
+  robosled; `shuntman status` shows `robosled: off, jobs run without the memory budget:` with the cause in
   words and the reason in parentheses, and `/healthz` shows `"state":"unbudgeted"` with the reason.
-  `shuntman.log` has one error line for each class that turns it off, `coreslot is off`, with the reason.
-  With no coreslot found at start, only the docker class has a gate, and it logs a warning instead:
-  `coreslot is not installed; runners start without the memory budget`. It turns on again by itself
-  once the coreslot binary at the path the pool found changes; a Mac where none was found needs the
+  `shuntman.log` has one error line for each class that turns it off, `robosled is off`, with the reason.
+  With no robosled found at start, only the docker class has a gate, and it logs a warning instead:
+  `robosled is not installed; runners start without the memory budget`. It turns on again by itself
+  once the robosled binary at the path the pool found changes; a Mac where none was found needs the
   restart above.
-- **The free slots.** Every 15 seconds the pool reads `coreslot status --json`; the heartbeat's free
-  slots are then no more than coreslot's `admits_mib` holds container jobs. A failed read, a status
-  without `admits_mib` (coreslot before 0.19.0) included, keeps the last value for 60 seconds, then
+- **The free slots.** Every 15 seconds the pool reads `robosled status --json`; the heartbeat's free
+  slots are then no more than robosled's `admits_mib` holds container jobs. A failed read, a status
+  without `admits_mib` included, keeps the last value for 60 seconds, then
   falls back to the free slots alone.
 - **A stopped or restarted pool.** A drain wakes every parked runner, to run without the budget. A
   started pool cancels, by id, the waiting requests a previous pool left under its labels, and wakes
   each surviving container launched parked, once; those run without the budget, as every survivor
   does. A docker VM is swept at start, so its parked job is lost like a running one.
-- **Uninstall.** Nothing to undo in coreslot: the holds end with the pool, and the pool keeps no file in
-  coreslot's state directory. `./install.sh --uninstall` leaves coreslot installed.
+- **Uninstall.** Nothing to undo in robosled: the holds end with the pool, and the pool keeps no file in
+  robosled's state directory. `./install.sh --uninstall` leaves robosled installed.
 - **Not a security control.** The park is a budget wait, not isolation: a job's image or a docker-class
   provision script can replace `park.sh` or plant the marker, which only removes that repository's own
-  wait. Nothing in a container reaches coreslot, a socket or a host folder; the wake runs from the host.
+  wait. Nothing in a container reaches robosled, a socket or a host folder; the wake runs from the host.
 
 The stated limits:
 
 1. A parked runner's own memory, a booted VM clone for the docker class, is outside the budget; only
-   coreslot's measured headroom counts it. A job never admitted holds its slot for up to 6 hours.
+   robosled's measured headroom counts it. A job never admitted holds its slot for up to 6 hours.
 2. A parked job renews its lock at GitHub like a running one, and a runner bug (actions/runner#4635)
    can abandon a job when a renewal fails; the longer the park, the larger that exposure.
-3. A hold whose runner found no job still counts as a coreslot run.
+3. A hold whose runner found no job still counts as a robosled run.
 
 ## A repository is not served
 
@@ -570,7 +570,7 @@ The fields:
 | `login` | `false` while the last read of the token from `gh` failed (see [Install](#install)); `/healthz` answers 503 then too |
 | `probe` | whether this is a probe run |
 | `jobs` | the cap on jobs: `max` (0: none) and `error`, `config` while the settings file is invalid, absent otherwise (see [Limiting concurrent jobs](#limiting-concurrent-jobs)) |
-| `projects` | one entry per project: `repo`, `identity`, `image`, `healthy`, a `reason` and its `class` (`starting`, `draining`, `setup`, `down`, `image`, `preflight`, `vm` or `runners`) when not healthy, `docker_class` on [the docker class](#the-docker-class)'s entry and `not_installed` on such an entry without Lima or, on Linux and WSL2, without `/dev/kvm` (healthy: it takes no docker jobs; `not_served` marks the KVM case), `stuck` when a job is queued that GitHub does not offer the pool (see [A job stays queued on a free pool](#a-job-stays-queued-on-a-free-pool)), and `coreslot` on an entry with a coreslot gate once the class is set up (see [coreslot](#coreslot)): its `state` (`idle`, `parked`, `held`, or `unbudgeted` while the budget is off, with the `reason`; the `reason` is `hold-lost` while a held runner's hold has ended before the runner), `parked` and `held` (runners parked for coreslot and runners admitted), and `unbudgeted` and `last_unbudgeted` (the runners running without the budget and the last reason) |
+| `projects` | one entry per project: `repo`, `identity`, `image`, `healthy`, a `reason` and its `class` (`starting`, `draining`, `setup`, `down`, `image`, `preflight`, `vm` or `runners`) when not healthy, `docker_class` on [the docker class](#the-docker-class)'s entry and `not_installed` on such an entry without Lima or, on Linux and WSL2, without `/dev/kvm` or QEMU (healthy: it takes no docker jobs; `not_served` marks the KVM or QEMU case), `stuck` when a job is queued that GitHub does not offer the pool (see [A job stays queued on a free pool](#a-job-stays-queued-on-a-free-pool)), and `robosled` on an entry with a robosled gate once the class is set up (see [robosled](#robosled)): its `state` (`idle`, `parked`, `held`, or `unbudgeted` while the budget is off, with the `reason`; the `reason` is `hold-lost` while a held runner's hold has ended before the runner), `parked` and `held` (runners parked for robosled and runners admitted), and `unbudgeted` and `last_unbudgeted` (the runners running without the budget and the last reason) |
 | `redacted` | `true` on the body served without the token; absent otherwise |
 
 `shuntman status` reads the same endpoint and prints it as text (see [CI went hosted](#ci-went-hosted)).
