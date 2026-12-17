@@ -15,7 +15,7 @@ pool v1.0.0 (7c4a8d0) on examplehost: docker ok, login ok, 6 slots, 0 in use
   alice/alpha (docker)  not served here: /dev/kvm or QEMU is not available
 ```
 
-With `/dev/kvm`, Lima and QEMU, a Linux or WSL2 host serves the class on Linux/WSL2, and its
+With `/dev/kvm`, Lima and QEMU, a Linux or WSL2 host can serve the class, and its
 `<identity>-docker` jobs run there. Without a host that serves the class they wait; they never fall
 back to a hosted runner.
 
@@ -117,7 +117,8 @@ before a repository commits the block.**
 ## What a job can reach
 
 Root inside its own VM, and so the runner's own credentials, valid for that one runner and job; the
-internet and the LAN through the VM's NAT; and the host's loopback services, as from a container job.
+internet and the LAN through the VM's NAT; and the host's loopback services through Lima's user-mode
+gateway (`192.168.5.2`), including on Linux where container jobs cannot reach loopback.
 [SECURITY.md](../SECURITY.md#residual-risk-host-services-are-reachable-from-jobs) has the measurements.
 
 ## Measured cost (Apple Silicon, 4 CPU / 6 GiB per VM)

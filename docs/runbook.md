@@ -425,8 +425,9 @@ What you see and do:
   the host is kept awake, and the restart's drain waits for it up to its bound. Check `limactl list`, delete
   the VM by hand, then restart the pool.
 - **Rebuilding the base by hand:** delete
-  `~/Library/Application Support/shuntman/docker-base-<identity>.key` on macOS; the next discovery pass (or a
-  restart) builds it again. On Linux and WSL2 the key is at `~/.local/share/shuntman/docker-base-<identity>.key`.
+  `~/Library/Application Support/shuntman/docker-base-<identity>.key` on macOS (or
+  `~/.local/share/shuntman/docker-base-<identity>.key` on Linux and WSL2); the next discovery pass (or a
+  restart) builds it again. The base itself, `shuntman-docker-base-main-<identity>`, is protected in Lima.
 - **After the block is removed** the pool stops the class but keeps its base (about 10 GiB) and its key
   file. To reclaim them: `limactl unprotect shuntman-docker-base-main-<identity>`, `limactl delete
   shuntman-docker-base-main-<identity>`, and delete `docker-base-<identity>.key`.
