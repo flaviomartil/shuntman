@@ -5,11 +5,11 @@
 // on its stdin, so the room stays held until the pool closes that pipe.
 //
 // A request can only fail towards waking the runner without the budget, never
-// towards a job left parked: a grant robosled gives outside the budget and a
-// request that ends before it is admitted each wake that one runner
-// unbudgeted. Only what the pool reads itself, a robosled it cannot start or
-// one too old for the flags or the status, latches the gate off until the
-// binary changes.
+// towards a job left parked: a grant robosled gives outside the budget, a
+// request that ends before it is admitted and a passing failure to start one
+// each wake that one runner unbudgeted. A robosled that is missing, fails to
+// start for any other cause or refuses the request's command line latches the
+// gate off until the binary changes.
 package admit
 
 import (
@@ -19,7 +19,10 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/shuntman/shuntman/internal/runner"
 )
 
 // GiveUp is how long a request may wait: GitHub's timeout-minutes counts the
@@ -27,8 +30,12 @@ import (
 // and the runner stopped (Bind returns false), never woken.
 const GiveUp = 360 * time.Minute
 
-// exitUsage is robosled's exit status for a command line it does not accept:
-// a robosled older than the flags the gate passes.
+// noGrantGrace is how long a request that can no longer be granted has to end
+// by itself; past it the runner is woken without the budget.
+const noGrantGrace = 30 * time.Second
+
+// exitUsage is robosled's exit status for a command line it does not accept: a
+// flag it does not know, or a size or a label it refuses.
 const exitUsage = 64
 
 // Latch reasons.
@@ -52,8 +59,8 @@ type Grant struct {
 
 // Proc is one running request.
 type Proc interface {
-	// Admitted yields one value on admission; it is closed empty when the
-	// child ended first.
+	// Admitted yields one value on admission; it is closed empty when no
+	// grant can come: the child ended first, or its stdout did.
 	Admitted() <-chan Grant
 	// Done yields the child's exit status (-1 when killed by a signal).
 	Done() <-chan int
@@ -75,6 +82,10 @@ type Config struct {
 	Self string
 	// Size returns the size flags, read per request, such as ["--mem", "4G"].
 	Size func() []string
+	// TrimTo, such as 2G and at most the size asked, is what an admitted
+	// request goes on reserving a minute after its admission (trim); "" keeps
+	// the size asked until the hold ends.
+	TrimTo string
 	// Start starts a request's process; StartProc is the real one.
 	Start func(path string, args []string) (Proc, error)
 	// Clock is the gate's time, nil time.Now; After its timer, nil time.After.
@@ -108,6 +119,7 @@ type held struct {
 	proc       Proc
 	unbudgeted string
 	lost       bool
+	ended      context.CancelFunc // ends the hold's trim; set with proc
 }
 
 // Gate makes one robosled request per runner.
@@ -127,6 +139,7 @@ type Gate struct {
 	parked   int
 	held     map[string]*held
 	lastUnbg string
+	trims    runner.FailureLog // of every runner's trim
 }
 
 // New returns a gate. With no robosled found it starts latched. With one, it
@@ -189,11 +202,14 @@ func (g *Gate) Bind(ctx context.Context, runner string, queued time.Time) bool {
 	}
 	p, err := g.cfg.Start(g.cfg.Robosled, g.args(queued))
 	if err != nil {
-		reason := ReasonStart
-		if errors.Is(err, os.ErrNotExist) {
-			reason = ReasonNotInstalled
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			g.latch(ReasonNotInstalled, err)
+		case !passing(err):
+			g.latch(ReasonStart, err)
+		case ctx.Err() == nil:
+			g.unbudgeted(ctx, runner, ReasonStart, slog.String("error", err.Error()))
 		}
-		g.latch(reason, err)
 		return ctx.Err() == nil
 	}
 	g.mu.Lock()
@@ -205,23 +221,41 @@ func (g *Gate) Bind(ctx context.Context, runner string, queued time.Time) bool {
 		g.parked--
 		g.mu.Unlock()
 	}()
-	select {
-	case grant, ok := <-p.Admitted():
-		if !ok {
-			return g.endedFirst(runner, <-p.Done())
+	giveUp := g.after(GiveUp)
+	admitted := p.Admitted()
+	var ended <-chan int         // set once no grant can come
+	var noGrant <-chan time.Time // then too: the child's time to end by itself
+	for {
+		select {
+		case grant, ok := <-admitted:
+			if ok {
+				return g.admitted(ctx, runner, p, grant)
+			}
+			admitted, ended, noGrant = nil, p.Done(), g.after(noGrantGrace)
+		case status := <-ended:
+			return g.endedFirst(ctx, runner, status)
+		case <-noGrant:
+			g.abandon(p)
+			g.unbudgeted(ctx, runner, "no grant")
+			return true
+		case <-ctx.Done():
+			g.abandon(p)
+			return false
+		case <-wake: // Stop, or a latch
+			g.abandon(p)
+			return ctx.Err() == nil
+		case <-giveUp:
+			g.log.Warn("robosled did not admit the runner within 6 hours; withdrawing its request", slog.String("runner", runner))
+			g.abandon(p)
+			return false
 		}
-		return g.admitted(ctx, runner, p, grant)
-	case <-ctx.Done():
-		g.abandon(p)
-		return false
-	case <-wake: // Stop, or a latch
-		g.abandon(p)
-		return ctx.Err() == nil
-	case <-g.after(GiveUp):
-		g.log.Warn("robosled did not admit the runner within 6 hours; withdrawing its request", slog.String("runner", runner))
-		g.abandon(p)
-		return false
 	}
+}
+
+// passing reports whether a failed start says nothing about robosled: the
+// machine was out of descriptors, processes or memory, and the next may do.
+func passing(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOMEM)
 }
 
 // admitted records an admission, unless ctx ended first: then the hold is
@@ -233,7 +267,8 @@ func (g *Gate) admitted(ctx context.Context, runner string, p Proc, grant Grant)
 		p.Close()
 		return false
 	}
-	h := &held{proc: p, unbudgeted: grant.Unbudgeted}
+	trimCtx, ended := context.WithCancel(context.Background())
+	h := &held{proc: p, unbudgeted: grant.Unbudgeted, ended: ended}
 	g.held[runner] = h
 	if grant.Unbudgeted != "" {
 		g.lastUnbg = grant.Unbudgeted
@@ -245,25 +280,36 @@ func (g *Gate) admitted(ctx context.Context, runner string, p Proc, grant Grant)
 		g.log.Info("robosled admitted the runner", slog.String("runner", runner), slog.String("hold", grant.Hold))
 	}
 	go g.watch(runner, h)
+	if g.cfg.TrimTo != "" && grant.Unbudgeted == "" {
+		go g.trim(trimCtx, runner, grant.Hold)
+	}
 	return true
 }
 
 // endedFirst handles a request whose child ended before it was admitted. A
 // usage exit latches the gate; any other status (75: the owner cancelled the
 // ticket) wakes this runner without the budget. Either way it is woken.
-func (g *Gate) endedFirst(runner string, status int) bool {
+func (g *Gate) endedFirst(ctx context.Context, runner string, status int) bool {
 	if status == exitUsage {
-		g.latch(ReasonTooOld, fmt.Errorf("robosled exited %d: it does not accept the flags the pool passes", status))
+		g.latch(ReasonTooOld, fmt.Errorf("robosled exited %d: it refused the pool's request", status))
 		return true
 	}
-	reason := fmt.Sprintf("exit %d", status)
-	g.log.Warn("the robosled request ended before it was admitted; waking the runner without the budget",
-		slog.String("runner", runner), slog.String("reason", reason))
+	g.unbudgeted(ctx, runner, fmt.Sprintf("exit %d", status))
+	return true
+}
+
+// unbudgeted records a runner woken without the budget, and why, unless ctx
+// ended first: then its Unbind may have run, and nothing would remove it.
+func (g *Gate) unbudgeted(ctx context.Context, runner, reason string, more ...any) {
+	g.log.Warn("the robosled request was not admitted; waking the runner without the budget",
+		append([]any{slog.String("runner", runner), slog.String("reason", reason)}, more...)...)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	g.held[runner] = &held{unbudgeted: reason}
 	g.lastUnbg = reason
-	return true
 }
 
 // abandon withdraws a request nobody waits for any more, and closes the hold
@@ -356,6 +402,7 @@ func (g *Gate) Unbind(runner string) {
 	delete(g.held, runner)
 	g.mu.Unlock()
 	if ok && h.proc != nil {
+		h.ended()
 		h.proc.Close()
 	}
 }
@@ -385,8 +432,9 @@ func (g *Gate) Close() {
 	}
 }
 
-// Health is the gate's state now.
+// Health is the gate's state now; a changed binary clears the latch first.
 func (g *Gate) Health() Health {
+	g.Budgeted()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	h := Health{Parked: g.parked, Held: len(g.held), LastUnbudgeted: g.lastUnbg}

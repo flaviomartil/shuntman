@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -302,17 +304,29 @@ func TestRemoveNotFoundIsNotAnError(t *testing.T) {
 
 func TestFailedRemoveKeepsTheRunnerForTheNextCall(t *testing.T) {
 	slots := NewSlots(1)
-	h := newHarness(slots)
+	var logs bytes.Buffer
+	h := newHarnessWith(slots, func(c *ScalerConfig) { c.Log = slog.New(slog.NewTextHandler(&logs, nil)) })
 	desired(t, h.scaler, 1)
+	// A lookup that failed before does not hide the removal's failure.
+	h.registry.lookupErr = errors.New("github: server error")
+	desired(t, h.scaler, 0)
+	h.registry.lookupErr = nil
 	h.docker.removeErr = func(string) error { return errors.New("daemon unavailable") }
 	desired(t, h.scaler, 0)
+	desired(t, h.scaler, 0)
+	if l := logs.String(); strings.Count(l, "server error") != 1 || strings.Count(l, "daemon unavailable") != 1 {
+		t.Fatalf("logged %q, want one warning for each step", l)
+	}
 	if slots.InUse() != 1 || h.scaler.Idle() != 1 {
 		t.Fatalf("in use %d idle %d after a failed remove, want 1 1", slots.InUse(), h.scaler.Idle())
 	}
 	h.docker.removeErr = nil
 	desired(t, h.scaler, 0)
-	if slots.InUse() != 0 || len(h.docker.removed()) != 2 {
-		t.Fatalf("in use %d after %d removes, want 0 after 2", slots.InUse(), len(h.docker.removed()))
+	if slots.InUse() != 0 || len(h.docker.removed()) != 3 {
+		t.Fatalf("in use %d after %d removes, want 0 after 3", slots.InUse(), len(h.docker.removed()))
+	}
+	if n := len(h.scaler.reapFailures); n != 0 {
+		t.Fatalf("%d failure records kept for runners that are gone", n)
 	}
 }
 
@@ -617,6 +631,35 @@ func TestLaunchDoesNotWaitForRobosled(t *testing.T) {
 	}
 }
 
+// A runner is settled once Bind lets it go: not while it starts, nor while it
+// waits. Mutation: counting a runner that starts, or one that waits.
+func TestSettledRunnersDoNotWait(t *testing.T) {
+	a, w := newFakeAdmit(), &fakeWaker{}
+	h := parkHarness(t, a, w)
+	h.starter.onStart = func(string) {
+		if n := h.scaler.Settled(); n != 0 {
+			t.Errorf("%d settled while one starts", n)
+		}
+	}
+	desired(t, h.scaler, 1)
+	name := a.nextBind(t)
+	if n := h.scaler.Settled(); n != 0 {
+		t.Fatalf("%d settled while one waits", n)
+	}
+	a.answers <- true
+	for deadline := time.Now().Add(2 * time.Second); h.scaler.Settled() != 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not settled within 2s of its admission")
+		}
+	}
+	h.scaler.Exited(name)
+	a.budgeted = false // an unparked runner waits for nothing, but it starts too
+	desired(t, h.scaler, 1)
+	if n := h.scaler.Settled(); n != 1 {
+		t.Fatalf("%d settled, want the unparked runner", n)
+	}
+}
+
 // A count dip leaves a busy parked runner's Bind waiting; the later
 // admission wakes it. Mutation: Bind on the reserving Desired's context ends
 // it.
@@ -694,37 +737,71 @@ func TestParkedGiveUpStopsTheRunner(t *testing.T) {
 	}
 }
 
-// A stop whose removal fails retries until it succeeds, then frees the slot
-// and closes the hold; a draining scaler stops retrying and releases anyway.
-// Mutation: a single try leaves the slot and no Unbind, or one remove.
+// A stop whose removal fails retries until it succeeds, while the scaler
+// drains too, then frees the slot and closes the hold. The failure is logged
+// at first and then hourly, though its text differs at every try, as limactl's
+// does. Mutation: a single try leaves the slot and no Unbind, or one remove;
+// logging each new text logs every try.
 func TestFailedStopRetriesTheRemoval(t *testing.T) {
-	for _, c := range []struct {
-		fails, removes int
-		drain          bool
-	}{{3, 4, false}, {1000, 1, true}} {
+	for _, drain := range []bool{false, true} {
 		a, w := newFakeAdmit(), &fakeWaker{}
-		h := parkHarness(t, a, w)
+		var logs bytes.Buffer // read only after Wait
+		h := newHarnessWith(NewSlots(2), func(c *ScalerConfig) {
+			c.Admit, c.Wake, c.Clock = a, w, &steppingClock{}
+			c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+		})
 		var mu sync.Mutex
-		fails := c.fails
+		const tries = 1000 // 5 s apart: 83 minutes
+		fails := tries
 		h.docker.removeErr = func(string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if fails > 0 {
 				fails--
-				return errors.New("daemon unavailable")
+				return fmt.Errorf("try %d: daemon unavailable", tries-fails)
 			}
 			return nil
 		}
 		desired(t, h.scaler, 1)
 		name := a.nextBind(t)
-		if c.drain {
+		if drain {
 			h.scaler.Drain()
 		}
 		a.answers <- false
 		eventually(t, "the runner is released", func() bool { return h.scaler.slots.InUse() == 0 })
-		if got := h.docker.removed(); len(got) != c.removes || !slices.Equal(a.unbound(), []string{name}) {
-			t.Fatalf("fails %d: removes %v, unbound %v; want %d removes of %s and its Unbind", c.fails, got, a.unbound(), c.removes, name)
+		h.scaler.Wait()
+		if got := h.docker.removed(); len(got) != tries+1 || !slices.Equal(a.unbound(), []string{name}) {
+			t.Fatalf("drain %v: %d removes, unbound %v; want %d removes of %s and its Unbind", drain, len(got), a.unbound(), tries+1, name)
 		}
+		if n := strings.Count(logs.String(), "daemon unavailable"); n != 2 || !strings.Contains(logs.String(), "try 721: ") {
+			t.Fatalf("drain %v: %d failures logged, want the first and the one an hour later:\n%s", drain, n, logs.String())
+		}
+	}
+}
+
+// A stop still failing when the scaler aborts leaves its runner held, so the
+// drain that aborted it removes the runner or records that it may still run.
+// Mutation: releasing it whatever the removal did leaves Held empty.
+func TestAbortedStopKeepsTheRunnerHeld(t *testing.T) {
+	a, w := newFakeAdmit(), &fakeWaker{}
+	h := newHarnessWith(NewSlots(2), func(c *ScalerConfig) { c.Admit, c.Wake = a, w })
+	failed := make(chan struct{}, 1)
+	h.docker.removeErr = func(string) error {
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
+		return errors.New("daemon unavailable")
+	}
+	desired(t, h.scaler, 1)
+	name := a.nextBind(t)
+	a.answers <- false
+	<-failed
+	h.scaler.Drain()
+	h.scaler.Abort()
+	h.scaler.Wait()
+	if held := h.scaler.Held(); len(held) != 1 || held[0].Name != name {
+		t.Fatalf("held %v after the abort, want %s", held, name)
 	}
 }
 

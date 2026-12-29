@@ -13,8 +13,9 @@
 # root fails because the runner resolves its root through bin/.
 #
 # The JIT configuration lives in one unexported shell variable and reaches the
-# runner as an argument only. It is never exported, so no process environment
-# carries it.
+# runner in ACTIONS_RUNNER_INPUT_JITCONFIG, set for that child only: the runner
+# drops the variable before it starts a job. It is never an argument, because
+# every user of a Linux host can read the arguments of any process.
 #
 # SHUNTMAN_MOUNT, SHUNTMAN_ROOT, SHUNTMAN_CA_PATHS and SHUNTMAN_PROC_STATUS
 # exist for the tests and are honoured only when SHUNTMAN_TEST_HOOKS=1 is also
@@ -46,6 +47,13 @@ esac
 # 1. The JIT configuration, from stdin, before anything else, then the park
 # line. The hook is the read-only mount's park.sh, never the writable copy.
 unset shuntman_jit
+# The runner reads the variable's name without regard to case, so a spelling the
+# image sets could win over the pool's.
+shopt -s nocasematch
+for shuntman_name in ${!A@} ${!a@}; do
+	if [[ $shuntman_name == ACTIONS_RUNNER_INPUT_JITCONFIG ]]; then unset "$shuntman_name"; fi
+done
+shopt -u nocasematch
 hook=
 if [ "$mode" = job ]; then
 	IFS= read -r shuntman_jit || [ -n "${shuntman_jit:-}" ] || true
@@ -63,11 +71,26 @@ fi
 # 2. A writable runner root. cp -a keeps modes and symlinks; failing to keep
 # the owner is not an error for a non-root user. The root's own mode is copied
 # too, so make it writable for the owner again.
+#
+# The runner's own files the image left there go first, by the names its source
+# reads (HostContext.GetConfigFile and Program.cs, v2.339.1). The first six decide
+# who the runner is: it reads the migrated ones before those of the pool's
+# configuration, and sets a .env over its environment. If one of them stays, the
+# start stops. .setup_info, a text for the job's log, is the image's to give.
 if [ ! -d "$mount_dir" ]; then
 	echo "shuntman: runner tree $mount_dir not found" >&2
 	exit 2
 fi
 mkdir -p "$root_dir"
+for old in .env .runner .runner_migrated .credentials .credentials_migrated .credentials_rsaparams; do
+	if ! rm -f "$root_dir/$old" 2>/dev/null && [ -f "$root_dir/$old" ]; then
+		echo "shuntman: the image's $root_dir/$old cannot be removed, and the runner would read it as its own; delete it in the image" >&2
+		exit 2
+	fi
+done
+for old in .credential_store .service .certificates .options .path; do
+	rm -f "$root_dir/$old" 2>/dev/null || true
+done
 cp -a "$mount_dir"/. "$root_dir"/
 chmod u+w "$root_dir"
 
@@ -146,7 +169,8 @@ child=
 set -m
 trap 'if [ -n "$child" ]; then kill -s TERM "$child" 2>/dev/null || true; fi' TERM INT
 
-env RUNNER_MANUALLY_TRAP_SIG=1 ${hook:+"$hook"} ${invariant:+"$invariant"} "$root_dir/run.sh" --jitconfig "$shuntman_jit" </dev/null &
+# Before env, not after it: there the configuration would be an argument of env.
+ACTIONS_RUNNER_INPUT_JITCONFIG=$shuntman_jit env RUNNER_MANUALLY_TRAP_SIG=1 ${hook:+"$hook"} ${invariant:+"$invariant"} "$root_dir/run.sh" </dev/null &
 child=$!
 
 # A trapped signal makes wait return early with a status above 128. Wait again

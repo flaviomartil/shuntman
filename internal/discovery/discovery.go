@@ -34,10 +34,6 @@ type Marker struct {
 	// <identity>-docker, each in a throwaway Linux VM with its own Docker
 	// daemon. Nil when the marker has no "docker" block.
 	Docker *DockerVM
-	// Machines is the "machines" list: heartbeat machine names in the order
-	// the repository prefers them; machines it does not list come after the
-	// listed ones, by name. Nil when the marker has none.
-	Machines []string
 	// Arch is the "arch" list: the architectures (arm64, amd64) whose
 	// machines serve the repository. Nil when the marker has none: every one.
 	Arch []string
@@ -62,7 +58,6 @@ type rawMarker struct {
 	Dockerfile *string      `json:"dockerfile"`
 	Inputs     *[]string    `json:"inputs"`
 	Docker     *rawDockerVM `json:"docker"`
-	Machines   *[]string    `json:"machines"`
 	Arch       *[]string    `json:"arch"`
 }
 
@@ -112,10 +107,6 @@ func ParseMarker(b []byte) (Marker, error) {
 	if err != nil {
 		return Marker{}, err
 	}
-	machines, err := parseList("machines", "machine", raw.Machines, machine.ValidVarMachine, "1 to 12 of A-Z and 0-9")
-	if err != nil {
-		return Marker{}, err
-	}
 	arch, err := parseList("arch", "architecture", raw.Arch, machine.ValidArch, "arm64 or amd64")
 	if err != nil {
 		return Marker{}, err
@@ -132,7 +123,7 @@ func ParseMarker(b []byte) (Marker, error) {
 			}
 			return Marker{}, fmt.Errorf("marker image %q must be pinned by digest as name@sha256:<64 hex>", *raw.Image)
 		}
-		return Marker{Image: *raw.Image, Docker: docker, Machines: machines, Arch: arch}, nil
+		return Marker{Image: *raw.Image, Docker: docker, Arch: arch}, nil
 	}
 
 	if raw.Dockerfile == nil || raw.Inputs == nil || len(*raw.Inputs) == 0 {
@@ -149,7 +140,7 @@ func ParseMarker(b []byte) (Marker, error) {
 	if !inside(dockerfile, inputs) {
 		return Marker{}, fmt.Errorf("marker dockerfile %q does not lie inside any of its inputs", dockerfile)
 	}
-	return Marker{Dockerfile: dockerfile, Inputs: inputs, Docker: docker, Machines: machines, Arch: arch}, nil
+	return Marker{Dockerfile: dockerfile, Inputs: inputs, Docker: docker, Arch: arch}, nil
 }
 
 // parseDockerVM validates the optional docker block: a provision script and a
@@ -282,6 +273,8 @@ const cacheMaxAge = time.Hour
 // account's shared REST budget. A failed read is never kept. The visibility
 // re-check is not cached: it runs every pass for every repository with a
 // marker, so a served repository turned public is caught by the next pass.
+// Entries are never pruned: one whose repository or branch is gone is not asked
+// for again, and there are at most as many as the account had of both.
 type Cache struct {
 	now     func() time.Time
 	entries map[cacheKey]cacheEntry
@@ -332,13 +325,16 @@ func (c *Cache) readMarker(ctx context.Context, src Source, repo, ref, branch st
 
 // Result is one discovery pass. Projects are the repositories to serve.
 // Errored are the repositories (owner/name) that were skipped only because a
-// call about them failed (the marker read or the visibility re-check);
+// call about them failed (the marker read or the visibility re-check), with
+// that error;
 // whether they still qualify is unknown, so a caller keeps whatever it does
-// with them unchanged. A repository skipped for a known reason (gone, public,
-// no marker, an invalid marker) is in neither list.
+// with them unchanged. Invalid are those whose marker is malformed, with the
+// reason. A repository skipped for another known reason (gone, public, no
+// marker) is in no list.
 type Result struct {
 	Projects []Project
-	Errored  []string
+	Errored  map[string]error
+	Invalid  map[string]error
 }
 
 // Discover lists the private repositories the account owns and returns the
@@ -356,7 +352,7 @@ func Discover(ctx context.Context, src Source, opt Options, log *slog.Logger) (R
 	if err != nil {
 		return Result{}, fmt.Errorf("listing private repositories: %w", err)
 	}
-	var res Result
+	res := Result{Errored: map[string]error{}, Invalid: map[string]error{}}
 	seen := map[string]string{} // identity -> repo
 	only := false
 	for _, r := range listed {
@@ -383,7 +379,7 @@ func Discover(ctx context.Context, src Source, opt Options, log *slog.Logger) (R
 			raw, err := opt.Cache.readMarker(ctx, src, r.FullName, ref, branch, r.PushedAt)
 			if err != nil {
 				log.Warn("skipping repository: the marker could not be read", "repo", r.FullName, "ref", ref, "reason", err.Error())
-				res.Errored = append(res.Errored, r.FullName)
+				res.Errored[r.FullName] = err
 				return nil, false
 			}
 			if raw == nil {
@@ -404,7 +400,7 @@ func Discover(ctx context.Context, src Source, opt Options, log *slog.Logger) (R
 		if err != nil {
 			// One repository's failure never costs the others their place.
 			log.Warn("skipping repository: the visibility re-check failed", "repo", r.FullName, "reason", err.Error())
-			res.Errored = append(res.Errored, r.FullName)
+			res.Errored[r.FullName] = err
 			continue
 		}
 		if !cur.Private {
@@ -433,6 +429,7 @@ func Discover(ctx context.Context, src Source, opt Options, log *slog.Logger) (R
 		marker, err := ParseMarker(raw)
 		if err != nil {
 			log.Warn("skipping repository: invalid marker", "repo", r.FullName, "ref", ref, "reason", err.Error())
+			res.Invalid[r.FullName] = err
 			continue
 		}
 		id := Identity(cur.Name)

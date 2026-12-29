@@ -12,8 +12,8 @@ holds your `gh` login and runs the code of your private repositories.
   Local hostname. On Linux it is the host name's first label, reduced the same way.
 - **Labels.** Workflows target the shared label `<identity>-local`, or `<identity>-local-<arch>` for
   one architecture, `arm64` or `amd64`. Each machine registers its own scale set,
-  `<identity>-<machine>`, and every scale set also carries the shared label and its architecture's,
-  so GitHub gives a job to any machine that is up and, for the architecture's label, of that
+  `<identity>-<machine>`, which also carries the shared label, and a second one for the jobs tied to its
+  architecture, so GitHub gives a job to any machine that is up and, for the architecture's label, of that
   architecture ([the docker class](#the-docker-class) has its own label). In probe mode every one
   of these names carries a `probe-` prefix.
 - **Marker.** `.github/shuntman.json` on a repository's default branch opts the repository in (see the
@@ -22,14 +22,21 @@ holds your `gh` login and runs the code of your private repositories.
   `"<unix epoch> <slots> <free> <arch>"`, for example `"1796916768 3 2 arm64"`, but only for a
   project that is healthy, only while Docker answers, and never in probe mode. `<free>` is the slots
   the machine would fill now. The `route` action reads it and sends the expensive jobs to the
-  machines while a heartbeat is fresh (at most 300 seconds old).
+  machines while a heartbeat is fresh (at most 300 seconds old). A machine that can start no job
+  withdraws it: the epoch becomes 0, which is never fresh. The pool does so within seconds when the
+  project turns unhealthy or Docker goes down, when the pool is told to stop, and before a Mac goes to
+  sleep. A sleeping Mac also offers GitHub no capacity, through its brief maintenance wakes, until macOS
+  is fully awake; then it writes its heartbeat at once. The log says `msg=power awake=false` and
+  `awake=true` for each. The Mac never waits more than 5 seconds for the pool. A machine that dies without a word leaves its
+  last heartbeat to age.
 - **Slots.** How many jobs one Mac runs at once:
   `min(floor((round(GiB) - 2) / 4), floor(CPUs / 2), 8)`, where `GiB` and `CPUs` are what Docker
   reports. The pool refuses to start below 1. Every project on the Mac shares them. Each scale set tells GitHub
-  how many jobs it can take now: the free slots plus its own running jobs, or 0 while it drains. So
+  how many jobs it can take now: the free slots plus its own running jobs, fewer while another machine
+  should take them ([the machine order](../README.md#routing-and-fallback-to-github-hosted-runners)), or 0 while it drains. So
   while one project's jobs hold every slot, GitHub keeps another project's new jobs off this Mac
-  until a slot frees (another Mac that is up can still take them). A new count reaches GitHub with
-  the scale set's next message request, within about 50 seconds.
+  until a slot frees (another Mac that is up can still take them). A new count reaches GitHub at
+  once: it ends the scale set's open message request.
 
 ## Install
 
@@ -139,7 +146,9 @@ its drain ends and is not restarted, so run the installer again after it has exi
 log). A run started while the pool still drains only waits for it: it never signals a draining pool
 twice. If anything fails after the old
 pool was stopped, or the installer is interrupted then, it says
-`the old pool is stopped and the new one is not running`; run it again.
+`no pool is running here`, or, during the wait,
+`the old pool goes on draining`; run it again. Interrupted while something still answers on the
+pool's address, it says neither: that may be the old pool or another one.
 
 The drain is bounded at 40 minutes, which is not above every job timeout a served repository may
 set. A job still running at the bound is stopped (its container is removed) on an upgrade or an
@@ -188,13 +197,14 @@ to 46 minutes; if the pool is still draining then, nothing is removed and the in
 unloads the agent and waits until launchd has let go of it, then runs `shuntman forget` (deletes `SHUNTMAN_HB_<MACHINE>` from every repository the pool serves; other Macs'
 variables are never touched), then removes the plist and the binary. The order matters: the heartbeat
 dies with the process, so a variable deleted before the pool is gone could be written again. Workflows
-fall back to hosted runners within five minutes, since a heartbeat is fresh for no longer than that.
-Logs, the cache and the Docker images stay; delete them by hand if you want the space back. The
-settings file stays too.
+fall back to hosted runners at once, since the stopping pool withdraws its heartbeats.
+Logs, the cache, the health token, the Docker images and network, the docker class's base VMs and the
+settings file stay, as the last line says; delete them by hand if you want the space back.
 
 The pool deletes its scale sets while it drains. If it was not running when you uninstalled, or its
 drain hit the bound, a scale set can be left: check each served repository's Settings > Actions >
-Runners for a leftover `<identity>-<machine>` scale set and remove it there.
+Runners for a leftover `<identity>-<machine>` or `<identity>-local-<arch>-<machine>` scale set and
+remove it there.
 
 `gh auth logout` without revoking the token does not stop a running pool: it keeps the token it
 read until it restarts. Restart it (or uninstall it), or revoke the token, to cut it off at once.
@@ -224,7 +234,7 @@ version. A first start that is still building the runner image after a minute en
 
 An upgrade stops the old pool with `sudo systemctl stop --no-block shuntman` and waits for its
 drain, as on a Mac. If the drain outlasts the installer's bound, nothing is replaced, and systemd
-goes on draining. After the wait the installer runs `sudo true`. A drain can outlast sudo's
+goes on draining. After the wait the installer runs `sudo systemctl daemon-reload`: a drain can outlast sudo's
 credential cache (15 minutes on Ubuntu), so where sudo asks for a password, the prompt comes there,
 before anything is replaced.
 
@@ -299,7 +309,7 @@ instead, which drains it first.
   Set `instanceIdleTimeout=-1` under `[general]` in `%UserProfile%\.wslconfig` (it applies to every
   distro), and start the distro at Windows start-up, for example with a scheduled task that runs
   `wsl.exe -d <distro> --exec /bin/true`. The installer prints both.
-- **Sleep.** When Windows sleeps, the WSL VM stops with it. The heartbeat goes stale within 5
+- **Sleep.** When Windows sleeps, the WSL VM stops with it, unannounced. The heartbeat goes stale within 5
   minutes, and `route` falls back to the hosted label.
 - **The drain.** `wsl --terminate` and `wsl --shutdown` give the distro 10 to 30 seconds, whatever
   the unit says. The job containers die with the VM, and their jobs need a re-run. Run
@@ -320,8 +330,8 @@ instead, which drains it first.
 2. Docker Desktop > Settings > General: tick "Start Docker Desktop when you sign in".
 3. `gh auth login --scopes repo,workflow,read:org`, as the account that owns the repositories.
 4. Run the installer.
-5. Check [`/healthz`](#health-and-logs-1) and, within two minutes, the `SHUNTMAN_HB_<MACHINE>` variable
-   in a served repository.
+5. Check that `shuntman status` shows the projects healthy, which a first image build or pull can
+   delay, and, within two minutes of that, the `SHUNTMAN_HB_<MACHINE>` variable in a served repository.
 
 Two Macs whose names agree in their first 12 letters and digits collide on the same scale set; the
 second one exits with a terminal error. Give one of them another `LocalHostName`.
@@ -349,8 +359,8 @@ does not tie it to one architecture.
    Engine may lack, and which is slow. So build from a Dockerfile, which each machine builds for
    itself, or exclude the repository.
 2. **Install** the pool on the new machine (see [Linux and WSL2](#linux-and-wsl2)).
-3. **Check** on any machine, within two minutes, that `shuntman status --machines` shows the new one
-   fresh in `k of k` repositories (see [The fleet](#the-fleet)).
+3. **Check** on any machine, within two minutes of the new one's projects being healthy, that
+   `shuntman status --machines` shows it fresh in `k of k` repositories (see [The fleet](#the-fleet)).
 
 ## Changing slots
 
@@ -431,34 +441,26 @@ What you see and do:
 - **After the block is removed** the pool stops the class but keeps its base (about 10 GiB) and its key
   file. To reclaim them: `limactl unprotect shuntman-docker-base-main-<identity>`, `limactl delete
   shuntman-docker-base-main-<identity>`, and delete `docker-base-<identity>.key`.
-- **robosled:** where a robosled [new enough](#robosled) is installed, each VM is cloned and booted as
-  soon as GitHub assigns the job, and parks before the job's first step until robosled admits it;
-  `shuntman status` adds a `robosled:` line under the class (see [robosled](#robosled)). A base build takes
-  its VM slot without asking robosled.
+- **robosled:** where it is installed, each VM parks before the job's first step until robosled admits
+  it (see [robosled](#robosled)). A base build takes its VM slot without asking robosled.
 
 ## robosled
 
-Robosled (formerly coreslot) admits work on a Mac by its memory. When it is installed, each job's runner takes its job at
-once and then **parks** before the job's first step until robosled admits the job's memory: a
+Robosled (formerly coreslot) admits work on a machine by its memory. The two are tested together on macOS
+and on WSL2; plain Linux is untried. When robosled is installed, each job's runner takes its
+job at once and then **parks** before the job's first step until robosled admits the job's memory: a
 container's share for the container class, the VM's memory for the
 [docker class](#the-docker-class).
 
-Parking needs a robosled whose `robosled run` accepts `--age`. With an older robosled the pool runs as
-it does without robosled: the first request that robosled rejects turns the budget off and wakes any
-job parked until then, no job waits for robosled after it, and `shuntman status` shows, under each
-class, `robosled: off, jobs run without the memory budget: the installed robosled is too old for the
-budget (robosled-too-old)`. Capping the free slots needs `mem.admits_mib` in `robosled status --json`,
-which robosled reports (see **The free slots** below). Replacing the robosled
-binary at the path the pool found at start with one new enough turns the budget on without a
-restart; a robosled installed at another path needs one (see **Where the pool looks** and
+Without robosled the jobs run at once, and so they do with one that refuses the pool's request (see
 **Unbudgeted** below).
 
 - **Where the pool looks.** Once, at start, in this order: `~/.local/bin/robosled`,
-  `/opt/homebrew/bin/robosled`, `/usr/local/bin/robosled`, then the launchd agent's `PATH`. The pool
-  runs the installed robosled and carries no copy of it. A Mac where none was found at start runs as
+  `/opt/homebrew/bin/robosled`, `/usr/local/bin/robosled`, then the service's own `PATH`. The pool
+  runs the installed robosled and carries no copy of it. A machine where none was found at start runs as
   before, without the budget and without parking, until the pool restarts: after installing robosled,
-  restart the pool once no job runs (`launchctl kickstart -k gui/$(id -u)/io.github.shuntman`). An
-  upgraded robosled needs no restart.
+  restart the pool once no job runs (`launchctl kickstart -k gui/$(id -u)/io.github.shuntman`; on Linux
+  and WSL2 `sudo systemctl restart shuntman`). An upgraded robosled needs no restart.
 - **The park.** The pool launches the runner at once, with a job-started hook from its read-only runner
   mount, `park.sh`, that waits for a marker file. Beside it the pool runs
   `robosled run --restart=no --label <label> --mem <size> --age <ms since GitHub queued the job> -- <pool> hold`,
@@ -469,36 +471,48 @@ restart; a robosled installed at another path needs one (see **Where the pool lo
   `shuntman status` shows `robosled: parked 1, held 0`.
 - **The wake.** Once robosled admits the job, the pool writes the marker from the host: a Docker exec
   of `park.sh --wake` in the container, or `limactl shell <vm> -- sudo -u runner -H park.sh --wake`.
-  Each call has a 10-second timeout and its output is discarded. A failed call is retried every 5
+  Each call has a 10-second timeout, which a hung `limactl` can overrun by 10 more, and its output is
+  discarded. A failed call is retried every 5
   seconds; after 2 minutes of failures the pool logs it and stops the runner (removes the container or
   deletes the VM), so the job fails visibly instead of holding its room. A removal that fails is
-  retried every 5 seconds until it succeeds or the pool drains; the slot and the robosled request are
-  released either way. `shuntman hold` keeps the room until the runner exits.
+  logged at first and then once an hour, and retried every 5 seconds until it succeeds, and the runner keeps its slot until then; a
+  drain tries once more at its bound. `shuntman hold` keeps the room until the runner exits.
+- **The reservation.** A job is admitted only when its whole size is free. A container keeps that size
+  reserved for its first minute and 2 GiB until the runner ends: its memory is Docker's, which robosled
+  already reads as used. The pool asks for that at the admission with `robosled trim <id> --to 2G`, and
+  `robosled status` shows the hold as `trimmed`. If the trim fails, the job runs on with
+  its whole size reserved, and `shuntman.log` warns `lowering the runner's reservation failed`, at first and
+  then once an hour. A robosled too busy to confirm the trim within 8 seconds leaves no warning. A docker
+  VM keeps its size reserved until it ends.
 - **What ends a park.** The admission; `robosled start <id>` (a forced start) or `robosled cancel <id>`,
   which wakes the runner without the budget; the run cancelled on GitHub, which ends the runner after
   the job's `cancel-timeout-minutes` (default 5) and withdraws its request; or 6 hours parked, after
   which the pool withdraws the request and stops the runner, never waking it. GitHub's `timeout-minutes`
   counts the parked time but does not end the park.
 - **Unbudgeted.** A runner is woken without the budget, and the rest stays as it is, when the request
-  ended before it was admitted (`exit 70`, `exit 75` for a cancelled ticket) or robosled granted it
-  outside the budget; `shuntman status` shows `robosled: parked 0, held 1, unbudgeted 1 (exit 75)`. Three
+  ended before it was admitted (`exit 70`, `exit 75` for a cancelled ticket), closed its output
+  without a grant and lived on for 30 seconds (`no grant`), robosled could not be started because the machine was out of file descriptors, processes or memory (`start`), or robosled granted it outside the budget; `shuntman status` shows `robosled: parked 0, held 1, unbudgeted 1 (exit 75)`. Three
   causes turn the budget off for the whole class and wake every parked runner: no robosled found or the
   found one could not be run (`not-installed`), any other failure to start it (`start`), and a robosled
-  that rejects these flags (`robosled-too-old`). Runners then start unparked, as without
+  that refuses the request's command line: a flag, a size or a label (`robosled-too-old`). Runners then start unparked, as without
   robosled; `shuntman status` shows `robosled: off, jobs run without the memory budget:` with the cause in
   words and the reason in parentheses, and `/healthz` shows `"state":"unbudgeted"` with the reason.
   `shuntman.log` has one error line for each class that turns it off, `robosled is off`, with the reason.
+  What robosled itself printed is in the warning before it, `robosled refused a request`.
   With no robosled found at start, only the docker class has a gate, and it logs a warning instead:
   `robosled is not installed; runners start without the memory budget`. It turns on again by itself
-  once the robosled binary at the path the pool found changes; a Mac where none was found needs the
+  once the robosled binary at the path the pool found changes; a machine where none was found needs the
   restart above.
 - **The free slots.** Every 15 seconds the pool reads `robosled status --json`; the heartbeat's free
-  slots are then no more than robosled's `admits_mib` holds container jobs. A failed read, a status
+  slots are then no more than robosled's `admits_mib` holds container jobs, less those started since
+  that read. A failed read, a status
   without `admits_mib` included, keeps the last value for 60 seconds, then
-  falls back to the free slots alone.
-- **A stopped or restarted pool.** A drain wakes every parked runner, to run without the budget. A
+  falls back to the free slots alone; `shuntman.log` warns when the reads start failing, and
+  once an hour while they do.
+- **A stopped or restarted pool.** A drain wakes every parked runner the pool started, to run without
+  the budget. A pool that ends without one (killed, Docker gone, or the login refused) leaves them parked. A
   started pool cancels, by id, the waiting requests a previous pool left under its labels, and wakes
-  each surviving container launched parked, once; those run without the budget, as every survivor
+  each surviving container launched parked, trying until it works (`shuntman status` names one whose wake failed); those run without the budget, as every survivor
   does. A docker VM is swept at start, so its parked job is lost like a running one.
 - **Uninstall.** Nothing to undo in robosled: the holds end with the pool, and the pool keeps no file in
   robosled's state directory. `./install.sh --uninstall` leaves robosled installed.
@@ -512,7 +526,6 @@ The stated limits:
    robosled's measured headroom counts it. A job never admitted holds its slot for up to 6 hours.
 2. A parked job renews its lock at GitHub like a running one, and a runner bug (actions/runner#4635)
    can abandon a job when a renewal fails; the longer the park, the larger that exposure.
-3. A hold whose runner found no job still counts as a robosled run.
 
 ## A repository is not served
 
@@ -531,13 +544,16 @@ grep 'skipping repository' ~/Library/Logs/shuntman/shuntman.log | tail
   [probe mode](#probe-mode). The pool logs this at debug level, which `shuntman.log` leaves out.
 - **`skipping repository: invalid marker`**, with the reason: the JSON has another shape than
   [the README's](../README.md#the-marker), an image without `@sha256:` and its 64-hex digest, both
-  forms at once, or a `dockerfile` outside its `inputs`.
+  forms at once, a `dockerfile` outside its `inputs`, or a key it does not know. `shuntman status`
+  shows the repository as `unhealthy: invalid marker:` with that reason.
 - **`skipping repository: identity collision`**: two repositories reduce to the same identity
   (`my-repo` and `My_Repo`); the one named `kept` is served. Rename the other.
 - **`skipping repository: the marker could not be read`** or
-  **`the visibility re-check failed`**: a GitHub call failed; the next pass tries again.
+  **`the visibility re-check failed`**: a GitHub call failed; the next pass tries again, and an
+  `invalid marker` stays in the status until then.
 - **`not served here: the marker's arch lists arm64`** (`grep 'not served here'`): the marker's
-  `"arch"` does not list this machine's architecture, so the machine leaves the repository to the others. It is logged once per
+  `"arch"` does not list this machine's architecture, so the machine leaves the repository to the others. `shuntman status`
+  says `not served here:` with both architectures. It is logged once per
   run, and a change of the marker takes effect at the next pass.
 - **Committed a moment ago.** Wait for the next pass, or restart the pool when no job is running:
   `launchctl kickstart -k gui/$(id -u)/io.github.shuntman`.
@@ -552,7 +568,8 @@ tail -f ~/Library/Logs/shuntman/shuntman.log
 `/healthz` answers 200 while Docker answers and `gh` gives the pool a token, and 503 otherwise,
 with the same JSON body. It answers from the moment the pool binds its address, also while it waits
 for a token. A request without the pool's health token gets the redacted body, which a job can read
-too (see below): `"redacted": true`, each `reason` cut to its `class`, and no `image` or `stuck`.
+too (see below): `"redacted": true`, each `reason` cut to its `class`, and no `image`, `stuck`, `unwoken`,
+`no_new_jobs`, `waiting_elsewhere` or `order_error`, nor a repository listed only for its marker.
 `shuntman status` sends the token; with `curl`, send it yourself:
 
 ```sh
@@ -569,9 +586,14 @@ The fields:
 | `vm_slots`, `vm_in_use` | the docker class's VM slots, `[docker] vms` (1 unless set) after the cap on jobs, and those in use ([docs/docker-class.md](docker-class.md)) |
 | `docker` | whether Docker answers |
 | `login` | `false` while the last read of the token from `gh` failed (see [Install](#install)); `/healthz` answers 503 then too |
+| `starting` | `true` until the pool has read Docker and prepared the runner image: `machine`, the slots and `docker` are not known before; absent otherwise |
 | `probe` | whether this is a probe run |
 | `jobs` | the cap on jobs: `max` (0: none) and `error`, `config` while the settings file is invalid, absent otherwise (see [Limiting concurrent jobs](#limiting-concurrent-jobs)) |
-| `projects` | one entry per project: `repo`, `identity`, `image`, `healthy`, a `reason` and its `class` (`starting`, `draining`, `setup`, `down`, `image`, `preflight`, `vm` or `runners`) when not healthy, `docker_class` on [the docker class](#the-docker-class)'s entry and `not_installed` on such an entry without Lima or, on Linux and WSL2, without `/dev/kvm` or QEMU (healthy: it takes no docker jobs; `not_served` marks the KVM or QEMU case), `stuck` when a job is queued that GitHub does not offer the pool (see [A job stays queued on a free pool](#a-job-stays-queued-on-a-free-pool)), and `robosled` on an entry with a robosled gate once the class is set up (see [robosled](#robosled)): its `state` (`idle`, `parked`, `held`, or `unbudgeted` while the budget is off, with the `reason`; the `reason` is `hold-lost` while a held runner's hold has ended before the runner), `parked` and `held` (runners parked for robosled and runners admitted), and `unbudgeted` and `last_unbudgeted` (the runners running without the budget and the last reason) |
+| `projects` | one entry per project: `repo`, `identity`, `image`, `healthy`, a `reason` and its `class` (`starting`, `draining`, `setup`, `down`, `image`, `preflight`, `vm`, `runners`, or `arch`, which is no fault: the marker's `"arch"` leaves this machine out) when not healthy, `docker_class` on [the docker class](#the-docker-class)'s entry and `not_installed` on such an entry without Lima or, on Linux and WSL2, without `/dev/kvm` or QEMU (healthy: it takes no docker jobs; `not_served` marks the KVM or QEMU case), `no_new_jobs`, why a project that is up takes no new job on this machine, absent when it takes one and from the body served without the token (that Docker is down is said by `docker` alone), `waiting_elsewhere` (`label`, `arch`, `seen_s`), a queued job that needs an architecture this machine does not serve, seen at most 10 minutes ago (the pool looks for queued jobs [as described below](#a-job-stays-queued-on-a-free-pool)), `order_error`, why the machine order set on this machine is not known to be published for the repository, absent likewise, `stuck` when a job is queued that GitHub does not offer the pool (see [A job stays queued on a free pool](#a-job-stays-queued-on-a-free-pool)), and `robosled` on an entry with a robosled gate once the class is set up (see [robosled](#robosled)): its `state` (`idle`, `parked`, `held`, or `unbudgeted` while the budget is off, with the `reason`; the `reason` is `hold-lost` while a held runner's hold has ended before the runner), `parked` and `held` (runners parked for robosled and runners admitted), and `unbudgeted` and `last_unbudgeted` (the runners running without the budget and the last reason) |
+| `order` | the latest machine order this pool has seen, `set_ms` (Unix milliseconds) and `machines`; `null` when none was ever set |
+| `machines` | every machine with a heartbeat in a served repository, this one included, in that order: `machine`, `arch`, `available`, `free` slots and `seen_unix`, the heartbeat's time |
+| `unwoken` | the runners an earlier pool left [parked](#robosled) that this one failed to wake so far, `runner` and `repo` (absent while the pool does not serve it); absent when there are none. The wake is tried again until it works. One may already run its job, so cancel the job on GitHub only if no step after `Set up runner` has begun: a parked job waits in that step |
+| `github_quota` | what is left of the hourly requests of the pool's GitHub login, which it shares with everything else that login does: `limit`, `left` and `reset_unix`, from the answers the pool gets anyway. GitHub counts in more than one window; this is the one with the least left. Absent before the first answer and from the body served without the token. Below a fifth `shuntman status` says it too |
 | `redacted` | `true` on the body served without the token; absent otherwise |
 
 `shuntman status` reads the same endpoint and prints it as text (see [CI went hosted](#ci-went-hosted)).
@@ -611,16 +633,17 @@ can run it, also while its own pool is down:
 ```
 
 ```
-machine       arch   heartbeat         slots  free  repositories
-EXAMPLEMACBO  arm64  fresh, 1m ago     3      2     6 of 6
-EXAMPLEPC     amd64  fresh, 3m ago     6      4     4 of 4
-OLDMAC        arm64  stale, 2d 3h ago  2      -     0 of 6
+machine       arch   heartbeat          slots  free  repositories
+EXAMPLEMACBO  arm64  fresh, 1m ago      3      2     6 of 6
+EXAMPLEPC     amd64  fresh, 3m ago      6      4     4 of 4
+OLDMAC        arm64  stale, 2d 3h ago   2      -     0 of 6
+RESTMAC       arm64  asleep or stopped  2      -     0 of 6
 ```
 
 - `heartbeat`: the age of the machine's newest heartbeat, `fresh` at most 300 seconds old and `stale`
   after that. A value more than 30 seconds ahead of this machine's clock never becomes the row, so a
   forged one cannot hide a machine's real heartbeat; a machine with no other value reads
-  `in the future`.
+  `in the future`. `asleep or stopped`: the machine withdrew its heartbeats.
 - `slots`: what the machine publishes, which a [cap on jobs](#limiting-concurrent-jobs) does not
   lower (`shuntman status` on that machine shows the cap). `free`: its free slots, `-` when not fresh.
 - `repositories`: `k of n`, where n counts the served repositories whose marker admits the machine's
@@ -633,7 +656,8 @@ OLDMAC        arm64  stale, 2d 3h ago  2      -     0 of 6
 The command makes one discovery pass and one variables read per served repository. A repository it
 could not read is named on stderr, the rest is shown, and the exit status is 1. `--json` prints
 `{"machines": [...], "errors": [...]}`: per machine `machine`, `arch`, `epoch`, `fresh`, `slots`,
-`free` (null when not fresh), `fresh_in` and `of`, and per error `repo` and `error`.
+`free` (null when not fresh), `fresh_in` and `of`, and per error `repo` (empty when
+the repositories could not be listed at all) and `error`.
 
 ## CI went hosted
 
@@ -660,12 +684,13 @@ no machine has a fresh heartbeat, so the question is why this one did not.
      `launchctl print gui/$(id -u)/io.github.shuntman` and the end of `shuntman.log` (Linux and WSL2:
      `systemctl status shuntman` and `journalctl -u shuntman`, see [Health and logs](#health-and-logs));
      a line starting `terminal:` names a cause the pool will not retry (see [Install](#install)).
-   - `docker down`: Docker does not answer. No heartbeat is written until it does.
+   - `is starting`: the pool has not read Docker or prepared the runner image yet; the log has its progress.
+   - `docker down`: Docker does not answer. The heartbeats are withdrawn until it does.
    - Healthy, but the log has `heartbeat write failed` with `Client.Timeout exceeded` or
      `i/o timeout`: the pool could not reach GitHub within 30 seconds.
    - `login lost`: `gh` cannot give the pool a token. The pool keeps retrying and writes no
      heartbeat meanwhile. Run `gh auth status`; if `gh` is logged out, run `gh auth login`.
-   - `unhealthy: <reason>` under a project: that project writes no heartbeat; the reason says why (see
+   - `unhealthy: <reason>` under a project: that project's heartbeat is withdrawn; the reason says why (see
      [Opting a project in or out](#opting-a-project-in-or-out)). `unhealthy: starting` is a project
      whose image and preflight are still on their way, as on a first start.
    - The repository is not listed at all: the pool does not serve it (see
@@ -802,7 +827,8 @@ busy. The report does not change `healthy`.
 
 The pool asks GitHub only while those conditions have held for 10 minutes, at most every 5 minutes
 per project, with at most 12 requests a check (the 10 newest queued and in-progress runs). A check
-that fails (a rate limit, a network error) logs at debug only and changes nothing.
+that fails (a rate limit, a network error) logs at debug only and changes nothing. GitHub does not
+count a request whose answer has not changed since the last one.
 
 To get the job moving, cancel the run and choose **Re-run all jobs**: the new attempt's jobs are
 offered to the pool as new requests.

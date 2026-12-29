@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/shuntman/shuntman/internal/health"
 	"github.com/shuntman/shuntman/internal/heartbeat"
 	"github.com/shuntman/shuntman/internal/machine"
+	"github.com/shuntman/shuntman/internal/power"
 	"github.com/shuntman/shuntman/internal/supervisor"
 )
 
@@ -43,6 +45,8 @@ commands:
   status [--json] [--health-addr ADDR]  show the running pool's state
   status --machines [--json]
                  show every machine of the pool, from the repositories' heartbeats
+  order [NAME... | --clear]
+                 print the machine order, or set it: jobs go to the first machine with room
   forget         delete this machine's heartbeat variable from every repository
   version        print the version and the commit
   print-defaults print the built-in defaults as JSON
@@ -55,6 +59,7 @@ type pool interface {
 	Snapshot() supervisor.Snapshot
 	FailOnLoginLoss(err error) bool
 	Wake() <-chan struct{}
+	SetAwake(awake bool)
 }
 
 // varWriter writes the heartbeat variables. *github.Client satisfies it.
@@ -84,6 +89,8 @@ type forgetter struct {
 type services struct {
 	newPool      func(cfg supervisor.Config, log *slog.Logger) (pool, varWriter, error)
 	newForgetter func() (forgetter, error)
+	// power reports the machine's sleeps and wakes (power.Watch).
+	power func(setAwake func(awake bool), log *slog.Logger) (<-chan power.Event, error)
 	// localName is this machine's name (machine.LocalName).
 	localName func(ctx context.Context) (string, error)
 	// startDeps are what the pool's start-up check reads, found as the
@@ -96,7 +103,9 @@ type services struct {
 	// goos is the OS the client runs on, the pool's own (runtime.GOOS): status
 	// words its hints for it.
 	goos string
-	// now is the time the fleet view judges heartbeats at.
+	// stateDir is the pool's directory, where the machine order is kept.
+	stateDir func() string
+	// now is the time the fleet view judges heartbeats at, and an order is set.
 	now func() time.Time
 }
 
@@ -112,6 +121,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return cmdRun(ctx, rest, stderr, svc)
 	case "status":
 		return cmdStatus(ctx, rest, stdout, stderr, svc)
+	case "order":
+		return cmdOrder(rest, stdout, stderr, svc)
 	case "forget":
 		return cmdForget(ctx, rest, stdout, stderr, svc)
 	case "version":
@@ -247,7 +258,11 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer, svc services) 
 
 	// The heartbeat lives and dies with the pool's signal context, not with
 	// the drain: once the pool is told to stop it claims no new jobs, so it
-	// stops advertising itself at once.
+	// withdraws its heartbeats at once.
+	events, err := svc.power(p.SetAwake, log)
+	if err != nil {
+		log.Warn("sleep is not announced here; asleep, this machine looks available until its heartbeat ages out", "error", err.Error())
+	}
 	hbCtx, stopHeartbeat := context.WithCancel(ctx)
 	hbDone := make(chan struct{})
 	go func() {
@@ -256,6 +271,7 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer, svc services) 
 			Every:    heartbeat.Every,
 			Snapshot: p.Snapshot,
 			Wake:     p.Wake(),
+			Power:    events,
 			Vars:     vars,
 			Fatal:    p.FailOnLoginLoss,
 			Log:      log,
@@ -284,20 +300,20 @@ func flagSet(fs *flag.FlagSet, name string) bool {
 	return set
 }
 
-// discover sets up the GitHub side and runs one-shot discovery; false once it
-// has logged why it could not.
-func discover(ctx context.Context, svc services, log *slog.Logger) (forgetter, discovery.Result, bool) {
+// discover sets up the GitHub side and runs one-shot discovery; it logs an
+// error before it returns it.
+func discover(ctx context.Context, svc services, log *slog.Logger) (forgetter, discovery.Result, error) {
 	f, err := svc.newForgetter()
 	if err != nil {
 		log.Error("setting up", "error", err.Error())
-		return forgetter{}, discovery.Result{}, false
+		return forgetter{}, discovery.Result{}, err
 	}
 	res, err := discovery.Discover(ctx, f.source, discovery.Options{}, log)
 	if err != nil {
 		log.Error("discovering the repositories", "error", err.Error())
-		return forgetter{}, discovery.Result{}, false
+		return forgetter{}, discovery.Result{}, err
 	}
-	return f, res, true
+	return f, res, nil
 }
 
 func cmdForget(ctx context.Context, args []string, stdout, stderr io.Writer, svc services) int {
@@ -315,13 +331,13 @@ func cmdForget(ctx context.Context, args []string, stdout, stderr io.Writer, svc
 		log.Error("no heartbeat variable for this machine", "error", err.Error())
 		return exitError
 	}
-	f, res, ok := discover(ctx, svc, log)
-	if !ok {
+	f, res, err := discover(ctx, svc, log)
+	if err != nil {
 		return exitError
 	}
 	// A repository discovery could not judge just now may still hold the
 	// variable; deleting what is already gone is not an error.
-	repos := slices.Clone(res.Errored)
+	repos := slices.Collect(maps.Keys(res.Errored))
 	for _, p := range res.Projects {
 		repos = append(repos, p.Repo)
 	}

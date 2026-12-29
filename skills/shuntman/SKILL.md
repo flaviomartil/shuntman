@@ -32,7 +32,10 @@ If it disagrees with this file, follow the README and tell the user.
 - Do not change Docker's or the system's settings yourself. Tell the user what to change.
 - Do not promise more than the README does. In particular, do not say it is faster or slower than
   GitHub-hosted runners: say that it depends on the machine and the jobs, as the README's FAQ does.
-  Do not say CI keeps running once the account's hosted jobs are blocked.
+  Do not promise that CI keeps running once the account's hosted jobs are blocked: the `route`
+  job is hosted, and the pool has not been run during a block. If GitHub refuses the user's hosted
+  jobs over billing, show them
+  <https://github.com/shuntman/shuntman/blob/main/docs/routing.md#run-with-no-hosted-job>.
 
 ## 0. Check that shuntman fits
 
@@ -219,10 +222,10 @@ The binary is not on the `PATH`:
 - macOS: `"$HOME/Library/Application Support/shuntman/bin/shuntman" status`
 - Linux and WSL2: `~/.local/share/shuntman/bin/shuntman status`
 
-Run it until the repository reads `healthy`. Right after the install it reads `unhealthy: starting`
-while the runner is downloaded (about 190 MB) and the image is built; that can take several minutes.
-Exit code 0 means the pool is up, 1 that it answers 503 (Docker down or the `gh` login lost), 3 that
-nothing answers.
+Run it until the repository reads `healthy`. Right after the install the pool `is starting` while the
+runner is downloaded (about 190 MB), then the repository reads `unhealthy: starting` while its image
+is built; that can take several minutes. Exit code 0 means the pool is up, 1 that it answers 503
+(still starting, Docker down or the `gh` login lost), 3 that nothing answers.
 
 Then, within two minutes, `gh variable list --repo OWNER/NAME` shows `SHUNTMAN_HB_<MACHINE>`.
 
@@ -247,3 +250,10 @@ Tell the user where the logs are: `~/Library/Logs/shuntman/shuntman.log` on macO
 Another machine joins the same pool by repeating steps 1, 4 and 5 on it. The marker and the workflow
 stay as they are. Two Macs whose names agree in their first 12 letters and digits collide; see
 [Adding a machine](https://github.com/shuntman/shuntman/blob/main/docs/runbook.md#adding-a-machine).
+
+## Other coding agents
+
+The skill also installs for Cursor (now Grok Build), OpenCode, Gemini CLI, Antigravity, GitHub Copilot,
+Windsurf (now Devin Desktop), Cline, Kilo Code, Zed, Goose and Amp: run `npx skills add shuntman/shuntman`
+and pick your agent. Their documentation says they load skills from `.agents/skills`; we have run it only
+in Claude Code and Codex. You do not need an agent to use shuntman.

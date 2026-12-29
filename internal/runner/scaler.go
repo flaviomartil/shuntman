@@ -37,12 +37,34 @@ var (
 	vetTimeout = 30 * time.Second
 )
 
-// A failed wake is retried every wakeRetry; past wakeGiveUp the runner is
-// stopped, so its hold closes and its job fails visibly.
+// A failed wake is retried every WakeRetry; past wakeGiveUp the runner is
+// stopped, so its hold closes and its job fails visibly. WakeTimeout bounds one
+// call.
 const (
-	wakeRetry, wakeGiveUp = 5 * time.Second, 2 * time.Minute
-	wakeTimeout           = 10 * time.Second
+	WakeRetry, wakeGiveUp = 5 * time.Second, 2 * time.Minute
+	WakeTimeout           = 10 * time.Second
 )
+
+// FailureLog says when to log a failure that a loop keeps retrying: at first,
+// then once an hour. It never compares the errors, whose text may hold another
+// program's timestamp. The zero value has seen no failure.
+type FailureLog struct{ next time.Time }
+
+// Failed reports whether to log a failure at now.
+func (l *FailureLog) Failed(now time.Time) bool {
+	if now.Before(l.next) {
+		return false
+	}
+	l.next = now.Add(time.Hour)
+	return true
+}
+
+// Recovered reports whether a success ends a failure, and forgets it.
+func (l *FailureLog) Recovered() bool {
+	failing := !l.next.IsZero()
+	l.next = time.Time{}
+	return failing
+}
 
 // JITSource mints a runner's JIT configuration. *scaleset.Client satisfies it.
 type JITSource interface {
@@ -169,6 +191,10 @@ type Scaler struct {
 	draining bool
 	// parked ends each parked runner's context, by name.
 	parked map[string]context.CancelFunc
+	// waiting holds the runners launched parked that Bind has not let go yet.
+	waiting map[string]bool
+	// reapFailures is each idle runner's failing reaps, by name and step.
+	reapFailures map[string]map[string]FailureLog
 	// noJob counts the runners in a row that went away without ever
 	// reporting a job: a container that exited idle, or a start that failed
 	// after its JIT configuration was minted. Any job report clears it.
@@ -204,6 +230,9 @@ func NewScaler(cfg ScalerConfig) *Scaler {
 		names:      newName,
 		runners:    map[string]runnerState{},
 		parked:     map[string]context.CancelFunc{},
+		waiting:    map[string]bool{},
+
+		reapFailures: map[string]map[string]FailureLog{},
 	}
 }
 
@@ -261,7 +290,7 @@ func (s *Scaler) Desired(ctx context.Context, count int, queued ...time.Time) in
 	// need is fixed up front, so a runner that dies while it starts is not
 	// replaced within the same call.
 	for i := range max(need, 0) {
-		name, ok := s.reserve(ctx, count)
+		name, ok := s.reserve(ctx, count, park)
 		if !ok || !s.launch(ctx, name, park) {
 			break
 		}
@@ -296,8 +325,8 @@ func (s *Scaler) vetted(ctx context.Context) bool {
 }
 
 // reserve names a new runner, takes a slot for it and records it starting,
-// if the scale set is below its target.
-func (s *Scaler) reserve(ctx context.Context, count int) (string, bool) {
+// if the scale set is below its target; with park it waits for robosled too.
+func (s *Scaler) reserve(ctx context.Context, count int, park bool) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil {
@@ -318,6 +347,9 @@ func (s *Scaler) reserve(ctx context.Context, count int) (string, bool) {
 		return "", false
 	}
 	s.runners[name] = stateStarting
+	if park {
+		s.waiting[name] = true
+	}
 	return name, true
 }
 
@@ -336,6 +368,9 @@ func (s *Scaler) park(name string, queued time.Time) {
 		defer cancel()
 		switch {
 		case s.admit.Bind(ctx, name, queued):
+			s.mu.Lock()
+			delete(s.waiting, name)
+			s.mu.Unlock()
 			s.wake(ctx, name)
 		case ctx.Err() == nil:
 			s.stop(name, "robosled did not admit the parked runner in time; stopping it")
@@ -343,12 +378,12 @@ func (s *Scaler) park(name string, queued time.Time) {
 	})
 }
 
-// wake writes the runner's marker, retrying every wakeRetry until a call
+// wake writes the runner's marker, retrying every WakeRetry until a call
 // succeeds or the runner ends; past wakeGiveUp it stops the runner.
 func (s *Scaler) wake(ctx context.Context, name string) {
 	began := s.clock.Now()
 	for {
-		call, cancel := context.WithTimeout(ctx, wakeTimeout)
+		call, cancel := context.WithTimeout(ctx, WakeTimeout)
 		err := s.waker.Wake(call, name)
 		cancel()
 		switch {
@@ -361,44 +396,49 @@ func (s *Scaler) wake(ctx context.Context, name string) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.clock.After(wakeRetry):
+		case <-s.clock.After(WakeRetry):
 		}
 	}
 }
 
-// stop removes a parked runner's container or VM, retrying every wakeRetry
-// while the runner is held and the scaler neither drains nor aborts, then
-// releases it (its slot and its hold) whatever the removal did.
+// stop removes a parked runner's container or VM and releases it (its slot and
+// its hold), retrying every WakeRetry while the removal fails. The
+// failure is logged as FailureLog says. At Abort the runner stays held: it may still run, and
+// the drain deals with the runners left.
 func (s *Scaler) stop(name, why string) {
 	s.log.Warn(why, slog.String("runner", name))
-	for {
+	var failures FailureLog
+	for s.holds(name) {
 		ctx, cancel := context.WithTimeout(context.Background(), reapTimeout)
 		err := RemoveContainer(ctx, s.docker, name)
 		cancel()
-		if err == nil || !s.stillStopping(name) {
-			break
+		if err == nil {
+			s.log.Info("parked runner removed", slog.String("runner", name))
+			s.release(name, false)
+			return
 		}
-		s.log.Warn("removing a parked runner", slog.String("runner", name), slog.String("error", err.Error()))
+		if failures.Failed(s.clock.Now()) {
+			s.log.Warn("removing a parked runner; retrying until it succeeds", slog.String("runner", name), slog.String("error", err.Error()))
+		}
 		select {
 		case <-s.abort.Done():
-		case <-s.clock.After(wakeRetry):
-			continue
+			return
+		case <-s.clock.After(WakeRetry):
 		}
-		break
 	}
-	s.release(name, false)
 }
 
-// stillStopping reports whether a failed stop of name should try again.
-func (s *Scaler) stillStopping(name string) bool {
+// holds reports whether the runner still holds its slot.
+func (s *Scaler) holds(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, held := s.runners[name]
-	return held && !s.draining && s.abort.Err() == nil
+	return held
 }
 
 // launch mints the runner's JIT configuration and starts its container,
-// parked if park, within launchTimeout. A runner Vet refuses is released without a mint. On
+// parked if park, within launchTimeout. A runner Vet refuses is released without a mint,
+// and Desired parks no runner whose launch failed. On
 // failure it unregisters the runner if its configuration was minted, then
 // releases its slot through Exited. A Drain that lands while the configuration
 // is minted is honoured the same way: the runner is unregistered and released
@@ -539,13 +579,11 @@ func (s *Scaler) reapOne(ctx context.Context, name string) {
 		s.keepBusy(name)
 		return
 	case err != nil:
-		s.log.Warn("unregistering an idle runner", slog.String("runner", name), slog.String("error", err.Error()))
-		s.keepIdle(name)
+		s.keepIdle(name, "unregistering an idle runner", err)
 		return
 	}
 	if err := RemoveContainer(ctx, s.docker, name); err != nil {
-		s.log.Warn("removing an idle runner", slog.String("runner", name), slog.String("error", err.Error()))
-		s.keepIdle(name)
+		s.keepIdle(name, "removing an idle runner", err)
 		return
 	}
 	s.log.Info("idle runner removed", slog.String("runner", name))
@@ -574,12 +612,21 @@ func (s *Scaler) keepBusy(name string) {
 }
 
 // keepIdle returns a runner whose reaping failed to idle, for the next call,
-// unless its container exited meanwhile.
-func (s *Scaler) keepIdle(name string) {
+// unless its container exited meanwhile. What failed is logged as FailureLog
+// says, each step by itself, since every call tries again.
+func (s *Scaler) keepIdle(name, what string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if st, ok := s.runners[name]; ok && st == stateReaping {
 		s.runners[name] = stateIdle
+		if s.reapFailures[name] == nil {
+			s.reapFailures[name] = map[string]FailureLog{}
+		}
+		failures := s.reapFailures[name][what]
+		if failures.Failed(s.clock.Now()) {
+			s.log.Warn(what, slog.String("runner", name), slog.String("error", err.Error()))
+		}
+		s.reapFailures[name][what] = failures
 	}
 }
 
@@ -650,6 +697,8 @@ func (s *Scaler) release(name string, failedStart bool) {
 		s.noJob++
 	}
 	delete(s.runners, name)
+	delete(s.waiting, name)
+	delete(s.reapFailures, name)
 	if cancel, ok := s.parked[name]; ok {
 		cancel()
 		delete(s.parked, name)
@@ -738,6 +787,20 @@ func (s *Scaler) Held() []HeldRunner {
 	}
 	slices.SortFunc(out, func(a, b HeldRunner) int { return strings.Compare(a.Name, b.Name) })
 	return out
+}
+
+// Settled counts the runners that are started and do not wait for robosled:
+// admitted, or running without its budget, whatever the reason.
+func (s *Scaler) Settled() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for name, st := range s.runners {
+		if st != stateStarting && !s.waiting[name] {
+			n++
+		}
+	}
+	return n
 }
 
 // BusyCount is the number of this scale set's runners running a job.

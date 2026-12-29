@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -96,7 +98,17 @@ type Client struct {
 	download *http.Client
 	// downloadIdle is how long a download may deliver no bytes before it is cut.
 	downloadIdle time.Duration
+
+	mu sync.Mutex
+	// answers are the GETs' last answers that had an ETag, by media type and
+	// URL, at most maxAnswers; quotas is noteQuota's.
+	answers map[string]*result
+	quotas  map[int64]Quota
 }
+
+// maxAnswers bounds the answers kept: a pool asks for a few per repository, and
+// for the jobs of runs that come and go.
+const maxAnswers = 200
 
 // New returns a Client. An empty baseURL means https://api.github.com.
 func New(tok TokenSource, baseURL string) *Client {
@@ -115,7 +127,45 @@ func New(tok TokenSource, baseURL string) *Client {
 		download: &http.Client{Transport: tr},
 
 		downloadIdle: downloadIdle,
+		answers:      map[string]*result{},
+		quotas:       map[int64]Quota{},
 	}
+}
+
+// Quota is what GitHub said is left of the account's hourly requests.
+type Quota struct {
+	Limit     int   `json:"limit"`
+	Left      int   `json:"left"`
+	ResetUnix int64 `json:"reset_unix"`
+}
+
+// Quota is the window with the least left of those not reset yet, nil when no
+// answer told of one.
+func (c *Client) Quota(now time.Time) *Quota {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var least *Quota
+	for reset, q := range c.quotas {
+		if reset <= now.Unix() {
+			delete(c.quotas, reset)
+		} else if least == nil || q.Left < least.Left {
+			least = &q
+		}
+	}
+	return least
+}
+
+// noteQuota keeps what an answer says of the quota, by the window's reset.
+func (c *Client) noteQuota(h http.Header) {
+	limit, err1 := strconv.Atoi(h.Get("X-RateLimit-Limit"))
+	left, err2 := strconv.Atoi(h.Get("X-RateLimit-Remaining"))
+	reset, err3 := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	if err := errors.Join(err1, err2, err3); err != nil || h.Get("X-RateLimit-Resource") != "core" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.quotas[reset] = Quota{limit, left, reset}
 }
 
 type result struct {
@@ -153,6 +203,8 @@ func (c *Client) do(ctx context.Context, method, rawURL, accept string, payload 
 	}
 }
 
+// once sends one request, a GET with the ETag of its last answer: GitHub counts
+// no request it answers 304, and that answer then stands.
 func (c *Client) once(ctx context.Context, method, rawURL, accept string, body []byte, tok string) (*result, error) {
 	var rd io.Reader
 	if body != nil {
@@ -172,6 +224,20 @@ func (c *Client) once(ctx context.Context, method, rawURL, accept string, body [
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	// The list of repositories is always read in full: an ETag covers the body
+	// alone, and a 304 to a login has no Link, so a new page would stay unseen.
+	// The list of variables has its total in the body.
+	keep := method == http.MethodGet && !strings.HasPrefix(rawURL, c.base+"/user/repos?")
+	key := accept + " " + rawURL
+	var last *result
+	if keep {
+		c.mu.Lock()
+		last = c.answers[key]
+		c.mu.Unlock()
+	}
+	if last != nil {
+		req.Header.Set("If-None-Match", last.header.Get("ETag"))
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("github: %s %s: %s", method, c.displayPath(rawURL), scrub(err.Error(), tok))
@@ -184,7 +250,23 @@ func (c *Client) once(ctx context.Context, method, rawURL, accept string, body [
 	if len(b) > maxBody {
 		return nil, fmt.Errorf("github: %s %s: response larger than %d bytes", method, c.displayPath(rawURL), maxBody)
 	}
-	return &result{status: resp.StatusCode, header: resp.Header, body: b, tok: tok}, nil
+	c.noteQuota(resp.Header)
+	if last != nil && resp.StatusCode == http.StatusNotModified {
+		return last, nil
+	}
+	res := &result{status: resp.StatusCode, header: resp.Header, body: b, tok: tok}
+	if keep && res.status == http.StatusOK && res.header.Get("ETag") != "" {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.answers) >= maxAnswers {
+			for old := range c.answers { // any one makes room
+				delete(c.answers, old)
+				break
+			}
+		}
+		c.answers[key] = res
+	}
+	return res, nil
 }
 
 func (c *Client) displayPath(rawURL string) string {

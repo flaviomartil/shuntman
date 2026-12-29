@@ -156,7 +156,7 @@ func TestDeleteLeavesTheScaleSetAtTheDrainBound(t *testing.T) {
 // with no runner name) are ignored.
 func TestRestartAfterKillReopensSession(t *testing.T) {
 	h := newHarness(t, 2, 1000, "alpha")
-	id := h.actions.AddScaleSet(alphaSet, alphaSet, "alpha-local", "alpha-local-arm64")
+	id := h.actions.AddScaleSet(alphaSet, alphaSet, "alpha-local")
 	h.docker.addIn("shuntman-aaaaaaaaaaaa", instanceLabels("main", "shuntman-aaaaaaaaaaaa"), container.StateExited)
 	h.docker.addIn("shuntman-bbbbbbbbbbbb", instanceLabels(probeInst, "shuntman-bbbbbbbbbbbb"), container.StateExited)
 	h.docker.add("unrelated", map[string]string{"other": "x"})
@@ -247,7 +247,7 @@ func TestGetScaleSetNilCreates(t *testing.T) {
 
 func TestExistingScaleSetReused(t *testing.T) {
 	h := newHarness(t, 2, 1000, "alpha")
-	h.actions.AddScaleSet(alphaSet, alphaSet, "alpha-local", "alpha-local-arm64")
+	h.actions.AddScaleSet(alphaSet, alphaSet, "alpha-local")
 	h.start()
 	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
 	if n := h.actions.Count("POST scaleset " + alphaSet); n != 0 {
@@ -261,8 +261,8 @@ func TestExistingScaleSetReused(t *testing.T) {
 	}
 }
 
-// Every container-class scale set carries the shared label <identity>-local
-// and the label of its machine's architecture, <identity>-local-<arch>.
+// A repository has a scale set with the shared label <identity>-local, and one
+// with the label of the machine's architecture, <identity>-local-<arch>.
 func TestSharedAndArchitectureLabels(t *testing.T) {
 	h := newHarness(t, 2, 1000, "alpha", "beta")
 	h.arch = "x64"
@@ -271,7 +271,10 @@ func TestSharedAndArchitectureLabels(t *testing.T) {
 	if got := h.sup.Snapshot().Arch; got != "amd64" {
 		t.Errorf("Snapshot().Arch = %q, want amd64", got)
 	}
-	for set, want := range map[string][]string{alphaSet: {alphaSet, "alpha-local", "alpha-local-amd64"}, betaSet: {betaSet, "beta-local", "beta-local-amd64"}} {
+	for set, want := range map[string][]string{
+		alphaSet: {alphaSet, "alpha-local"}, "alpha-local-amd64-examplemac": {"alpha-local-amd64-examplemac", "alpha-local-amd64"},
+		betaSet: {betaSet, "beta-local"}, "beta-local-amd64-examplemac": {"beta-local-amd64-examplemac", "beta-local-amd64"},
+	} {
 		if got := labelNames(h.actions.ScaleSet(set)); !slices.Equal(got, want) {
 			t.Errorf("%s labels %v, want %v", set, got, want)
 		}
@@ -521,7 +524,7 @@ func TestProbeModeIsolation(t *testing.T) {
 	if ss == nil {
 		t.Fatal("no probe- scale set")
 	}
-	if got, want := labelNames(ss), []string{"probe-" + alphaSet, "probe-alpha-local", "probe-alpha-local-amd64"}; !slices.Equal(got, want) {
+	if got, want := labelNames(ss), []string{"probe-" + alphaSet, "probe-alpha-local"}; !slices.Equal(got, want) {
 		t.Fatalf("labels %v, want %v", got, want)
 	}
 	if h.actions.ScaleSet(alphaSet) != nil || h.actions.ScaleSet("probe-"+betaSet) != nil || h.actions.ScaleSet(betaSet) != nil {
@@ -676,6 +679,9 @@ func TestStartupOutlastsAnUnreadableToken(t *testing.T) {
 		t.Fatalf("Run returned %v after %d token read(s)", *h.result, h.tok.readCount())
 	}
 	h.eventually("the lost login reported", func() bool { return !h.sup.Snapshot().Login })
+	if !h.sup.Snapshot().Starting {
+		t.Fatal("a pool that has not read Docker yet is not reported as starting")
+	}
 	select {
 	case <-serving:
 	default:
@@ -685,8 +691,8 @@ func TestStartupOutlastsAnUnreadableToken(t *testing.T) {
 	if waited := h.clock.Now().Sub(began); waited < 26*time.Minute+2*time.Minute {
 		t.Fatalf("served after %s, want the reads outlasting the old two-minute window", waited)
 	}
-	if !h.sup.Snapshot().Login {
-		t.Fatal("the login is still reported lost once a token was read")
+	if snap := h.sup.Snapshot(); !snap.Login || snap.Starting {
+		t.Fatalf("login %v, starting %v once a token was read and the pool serves", snap.Login, snap.Starting)
 	}
 }
 
@@ -1027,8 +1033,9 @@ func (h *harness) linesWith(substr string) []string {
 const archLine = "not served here: the marker's arch lists arm64"
 
 // A marker whose "arch" leaves this machine out starts no project of either
-// class: no image, no scale set, no health entry. It logs one Info line
-// however many passes see it.
+// class: no image, no scale set. Its health entry says so and is not healthy,
+// or the heartbeat would send it jobs. It logs one Info line however many
+// passes see it.
 func TestExcludedArchitectureServesNothing(t *testing.T) {
 	for name, docker := range map[string]bool{"container class": false, "docker class": true} {
 		t.Run(name, func(t *testing.T) {
@@ -1042,8 +1049,9 @@ func TestExcludedArchitectureServesNothing(t *testing.T) {
 			h.gh.repos[alphaRepo].marker = withArch(m, "arm64")
 			h.start()
 			h.eventually("two more discovery passes", func() bool { return h.gh.listings() >= 3 })
-			if _, ok := h.health(alphaRepo); ok {
-				t.Fatal("shuntman status lists a repository its marker keeps off this machine")
+			ps := h.sup.Snapshot().Projects
+			if len(ps) != 1 || ps[0].Healthy || !ps[0].Unserved || ps[0].Class != "arch" || ps[0].Reason != "its marker lists arm64, and this machine is amd64" {
+				t.Fatalf("health %+v, want one entry that says why", ps)
 			}
 			h.mu.Lock()
 			checked := slices.Clone(h.checked)
@@ -1085,10 +1093,53 @@ func TestMarkerArchitectureChangeDrainsAndStarts(t *testing.T) {
 	h.start()
 	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
 	h.gh.edit(func() { h.gh.repos[alphaRepo].marker = withArch(marker(), "amd64") })
-	h.eventually("alpha drained", func() bool { _, ok := h.health(alphaRepo); return !ok && h.actions.ScaleSet(alphaSet) == nil })
+	h.eventually("alpha drained", func() bool {
+		p, ok := h.health(alphaRepo)
+		return ok && p.Class == "arch" && h.actions.ScaleSet(alphaSet) == nil
+	})
 	if !h.logged("not served here: the marker's arch lists amd64") {
 		t.Fatal("the exclusion is not logged")
 	}
+	h.gh.edit(func() { h.gh.repos[alphaRepo].recheckErr = errors.New("github: server error") })
+	h.eventually("two failed passes", func() bool { return len(h.linesWith("the visibility re-check failed")) >= 2 })
+	if p, _ := h.health(alphaRepo); p.Class != "arch" {
+		t.Fatalf("while the re-check fails: %+v, want the exclusion still", p)
+	}
+	h.gh.edit(func() { h.gh.repos[alphaRepo].recheckErr = nil })
 	h.gh.edit(func() { h.gh.repos[alphaRepo].marker = marker() })
 	h.eventually("alpha served again", func() bool { return h.healthy(alphaRepo) })
+}
+
+// A repository whose marker is malformed is not served, and the snapshot says
+// so with the value at fault, until the marker is mended, also while GitHub
+// fails for it. Mutations: dropping the entry leaves the reason to the log
+// alone; taking every pass's list as it is. A huge value is cut, since
+// shuntman status reads 1 MiB for the whole pool.
+func TestMalformedMarkerIsShown(t *testing.T) {
+	h := newHarness(t, 2, 1000, "alpha")
+	good := h.gh.repos[alphaRepo].marker
+	h.gh.repos[alphaRepo].marker = strings.Replace(good, `{`, `{"arch":["x86"],`, 1)
+	h.start()
+	h.eventually("the marker's fault shown", func() bool {
+		p, ok := h.health(alphaRepo)
+		return ok && !p.Healthy && p.Unserved && p.Class == "setup" && strings.Contains(p.Reason, `invalid marker: marker arch: "x86" must be`)
+	})
+	if h.actions.ScaleSet(alphaSet) != nil {
+		t.Fatal("a repository with a malformed marker is served")
+	}
+	h.gh.edit(func() { h.gh.repos[alphaRepo].recheckErr = errors.New("github: server error") })
+	h.eventually("two failed passes", func() bool { return len(h.linesWith("the visibility re-check failed")) >= 2 })
+	if p, ok := h.health(alphaRepo); !ok || !strings.Contains(p.Reason, "invalid marker") {
+		t.Fatalf("while the re-check fails: %+v, want the marker's fault still", p)
+	}
+	h.gh.edit(func() {
+		h.gh.repos[alphaRepo].recheckErr = nil
+		h.gh.repos[alphaRepo].marker = strings.Replace(good, `{`, `{"arch":["`+strings.Repeat("a", 1<<20)+`"],`, 1)
+	})
+	h.eventually("a huge value cut", func() bool {
+		p, _ := h.health(alphaRepo)
+		return strings.Contains(p.Reason, "aaaaaaaaaa") && len(p.Reason) < 400
+	})
+	h.gh.edit(func() { h.gh.repos[alphaRepo].marker = good })
+	h.eventually("alpha healthy, its only entry", func() bool { return h.healthy(alphaRepo) && len(h.sup.Snapshot().Projects) == 1 })
 }

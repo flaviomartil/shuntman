@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -159,6 +160,10 @@ type GitHub interface {
 	// Variables reads a repository's Actions variables, for the spillover
 	// gate (spill.go).
 	Variables(ctx context.Context, full string) (map[string]string, error)
+	// SetVariable publishes the machine order set here.
+	SetVariable(ctx context.Context, full, name, value string) error
+	// Quota is what the last answers said is left of the hourly requests.
+	Quota(now time.Time) *github.Quota
 }
 
 // Session is an open message session of one scale set.
@@ -300,6 +305,9 @@ type Snapshot struct {
 	VMSlots int  `json:"vm_slots"`
 	VMInUse int  `json:"vm_in_use"`
 	Docker  bool `json:"docker"`
+	// Starting is true until the pool has read Docker and prepared the runner
+	// image: Machine, the slots and Docker are not known before.
+	Starting bool `json:"starting,omitempty"`
 	// Login is false while the last read of the token from gh failed: the
 	// pool waits for gh and takes no jobs meanwhile.
 	Login bool `json:"login"`
@@ -307,9 +315,28 @@ type Snapshot struct {
 	// Jobs is the cap on jobs from the settings file.
 	Jobs     JobsHealth      `json:"jobs"`
 	Projects []ProjectHealth `json:"projects"`
+	// Unwoken is the runners an earlier pool launched parked that this one
+	// failed to wake so far (survivors.go), by name; absent when there are none,
+	// and in the redacted body.
+	Unwoken []UnwokenRunner `json:"unwoken,omitempty"`
+	// Fleet is the machine order and the machines; the redacted body leaves
+	// it out.
+	*Fleet
+	// Quota is what is left of the GitHub login's hourly requests, which it
+	// shares with all else that login does; absent before the first answer and
+	// from the redacted body.
+	Quota *github.Quota `json:"github_quota,omitempty"`
 	// Redacted is set on the body /healthz serves without the pool's token:
-	// each reason is cut to its Class, and images and stuck jobs are left out.
+	// each reason is cut to its Class, and images, stuck jobs, NoNewJobs and
+	// Elsewhere are left out, and OrderError too.
 	Redacted bool `json:"redacted,omitempty"`
+}
+
+// UnwokenRunner is a runner that may still be parked, and its repository while
+// the pool serves it.
+type UnwokenRunner struct {
+	Runner string `json:"runner"`
+	Repo   string `json:"repo,omitempty"`
 }
 
 // ProjectHealth is one project's state. Healthy means its listener runs on an
@@ -320,9 +347,14 @@ type ProjectHealth struct {
 	Image    string `json:"image"`
 	Reason   string `json:"reason"`
 	// Class is the kind of Reason, one of a fixed set: starting, draining,
-	// setup, down, image, preflight, vm, runners. Empty while healthy.
+	// setup, down, image, preflight, vm, runners, arch. Empty while healthy.
+	// arch is no fault: the marker leaves this machine out.
 	Class   string `json:"class,omitempty"`
 	Healthy bool   `json:"healthy"`
+	// NoNewJobs is why a project that is up takes no new job now; absent when it
+	// takes one. It can name another machine: the health body without the token
+	// leaves it out.
+	NoNewJobs string `json:"no_new_jobs,omitempty"`
 	// DockerClass marks the repository's docker-class project
 	// (docs/docker-class.md), which no heartbeat advertises.
 	DockerClass bool `json:"docker_class,omitempty"`
@@ -333,9 +365,19 @@ type ProjectHealth struct {
 	// NotServed marks the /dev/kvm case in NotInstalled: Linux and WSL2
 	// serve the docker class only with KVM.
 	NotServed bool `json:"not_served,omitempty"`
+	// Unserved marks a repository listed only for its marker, malformed or for
+	// other machines. The health body without the token leaves it out.
+	Unserved bool `json:"-"`
 	// Stuck is the jobs the queued-job watch reports (queued.go); absent
 	// when there are none.
 	Stuck []StuckJob `json:"stuck,omitempty"`
+	// OrderError says why the machine order set here is not known to be in the
+	// repository, where every machine reads it. The health body without the token
+	// leaves it out.
+	OrderError string `json:"order_error,omitempty"`
+	// Elsewhere is a queued job only a machine of another architecture can take;
+	// absent when none was seen lately.
+	Elsewhere *ElsewhereJob `json:"waiting_elsewhere,omitempty"`
 	// Robosled is the entry's robosled gate (internal/admit); absent on the
 	// container class without robosled, and before the class is set up.
 	Robosled *admit.Health `json:"robosled,omitempty"`
@@ -386,9 +428,15 @@ type Supervisor struct {
 	// hostMem is the Mac's physical memory in bytes, 0 when unknown (Deps.HostMem).
 	hostMem int64
 	// admitsMiB is robosled's last mem.admits_mib, read at admitsAt; zero
-	// admitsAt for none (readAdmits).
-	admitsMiB int64
-	admitsAt  time.Time
+	// admitsAt for none (readAdmits). admitsCounts is how many runners it had
+	// counted by then (accounted).
+	admitsMiB    int64
+	admitsAt     time.Time
+	admitsCounts int
+	// orderErr is why the machine order set here cannot be read (ownOrder).
+	orderErr string
+	// asleep: the machine is going to sleep or has not fully woken (SetAwake).
+	asleep atomic.Bool
 	// vmLeak is set when a docker VM may still run (a delete, or the start-up
 	// sweep, failed): no docker VM starts until a restart.
 	vmLeak string
@@ -401,6 +449,11 @@ type Supervisor struct {
 	// public lists, by project key, the projects drained because their
 	// repository turned public, until the repository is served again.
 	public map[string]ProjectHealth
+	// invalid is the last discovery's malformed markers, by repository.
+	invalid map[string]error
+	// excluded says why, by repository, for those whose marker leaves this
+	// machine's architecture out.
+	excluded map[string]string
 	// survivors are the runners of a previous run still running at start, by
 	// runner name (survivors.go).
 	survivors map[string]*survivor
@@ -474,7 +527,7 @@ func New(cfg Config, deps Deps) *Supervisor {
 		}
 	}
 	if s.deps.AdmitStart == nil {
-		s.deps.AdmitStart = admit.StartProc
+		s.deps.AdmitStart = admit.StartProc(s.log)
 	}
 	return s
 }
@@ -598,6 +651,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	exits := subscribeHook{Docker: s.deps.Docker, onSubscribe: s.requestReconcile}
 	start(func() { runner.WatchExits(life, exits, instance, s.exited) })
 	start(func() { s.watchdog(life) })
+	for _, name := range s.unwoken() {
+		start(func() { s.wakeSurvivor(life, name) })
+	}
 	start(func() { s.watchQueued(life) })
 	start(func() { s.capacities(life) })
 	start(func() { s.releases(life, arch) })
@@ -680,6 +736,9 @@ func (s *Supervisor) shutdown(life context.Context, stopLife context.CancelFunc)
 	}()
 	select {
 	case <-done:
+		for _, name := range s.unwoken() {
+			s.log.Warn("stopping beside a runner of an earlier pool that is not woken; start the pool again, or cancel its job on GitHub if no step after 'Set up runner' has begun", "runner", name)
+		}
 		s.log.Info("drained")
 		return nil
 	case err := <-s.fatal:
@@ -854,7 +913,7 @@ func (s *Supervisor) discover(ctx, life context.Context) bool {
 	s.mu.Lock()
 	arch := s.arch
 	s.mu.Unlock()
-	admitted := res.Projects[:0:0]
+	admitted, excluded := res.Projects[:0:0], map[string]string{}
 	for _, p := range res.Projects {
 		// The marker's "arch" keeps a repository off the machines of other
 		// architectures: a project it does not admit stays out, so a running
@@ -863,6 +922,7 @@ func (s *Supervisor) discover(ctx, life context.Context) bool {
 			if s.firstNotServed(p.Repo + "\x00arch") { // once per run, apart from the docker class's line
 				s.log.Info("not served here: the marker's arch lists "+strings.Join(p.Marker.Arch, ", "), "repo", p.Repo)
 			}
+			excluded[p.Repo] = "its marker lists " + strings.Join(p.Marker.Arch, ", ") + ", and this machine is " + arch
 			continue
 		}
 		admitted = append(admitted, p)
@@ -872,14 +932,23 @@ func (s *Supervisor) discover(ctx, life context.Context) bool {
 		want[p.Repo] = true
 		want[p.Repo+dockerKey] = s.servesDocker(p)
 	}
-	errored := map[string]bool{}
-	for _, r := range res.Errored {
-		errored[r] = true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// An errored repository keeps its entry, as a project of it stays.
+	for repo, err := range s.invalid {
+		if res.Errored[repo] != nil {
+			res.Invalid[repo] = err
+		}
+	}
+	s.invalid = res.Invalid
+	for repo, why := range s.excluded {
+		if res.Errored[repo] != nil {
+			excluded[repo] = why
+		}
+	}
+	s.excluded = excluded
 	for key, pr := range s.projects {
-		if want[key] || errored[pr.repo] || pr.isDraining() {
+		if want[key] || res.Errored[pr.repo] != nil || pr.isDraining() {
 			continue
 		}
 		pr.log.Info("the project left discovery; draining")
@@ -920,7 +989,8 @@ func (s *Supervisor) startLocked(life context.Context, p discovery.Project, dock
 	s.projects[pr.key] = pr
 	pr.log.Info("serving the project")
 	s.goLocked(pr.run, true)
-	s.goLocked(pr.spill, !docker)
+	// No other machine takes a probe's jobs.
+	s.goLocked(pr.spill, !docker && !s.cfg.Probe)
 }
 
 func (s *Supervisor) drainLocked(life context.Context, pr *project, deadline time.Time) {
@@ -959,6 +1029,15 @@ func (s *Supervisor) goLocked(f func(), ok bool) {
 	}
 }
 
+// SetAwake tells the pool whether the machine is awake; it is until told
+// otherwise. While it is not, every project advertises a capacity of 0, so
+// GitHub assigns it no job; the jobs already here go on. It does not block.
+func (s *Supervisor) SetAwake(awake bool) {
+	if s.asleep.Swap(!awake) == awake {
+		s.requestCapacity()
+	}
+}
+
 // closeSessions closes every session still open, after the projects stopped
 // without a drain. Scale sets are left for the next start.
 func (s *Supervisor) closeSessions() {
@@ -966,7 +1045,9 @@ func (s *Supervisor) closeSessions() {
 	prs := s.projectList()
 	s.mu.Unlock()
 	for _, pr := range prs {
-		pr.closeSession(context.Background())
+		for _, st := range pr.sets {
+			st.closeSession(context.Background())
+		}
 	}
 }
 
@@ -999,8 +1080,8 @@ func (s *Supervisor) scalers() []*runner.Scaler {
 	s.mu.Unlock()
 	var out []*runner.Scaler
 	for _, pr := range prs {
-		if sc := pr.getScaler(); sc != nil && !pr.docker {
-			out = append(out, sc)
+		if !pr.docker {
+			out = append(out, pr.scalers()...)
 		}
 	}
 	return out
@@ -1071,13 +1152,35 @@ func (s *Supervisor) Snapshot() Snapshot {
 	}
 	slots, vmSlots := s.slots, s.vmSlots
 	prs := s.projectList()
+	for _, name := range slices.Sorted(maps.Keys(s.survivors)) {
+		if e := s.survivors[name]; e.parked && e.failed {
+			u := UnwokenRunner{Runner: name}
+			for _, pr := range prs {
+				if pr.identity == e.project {
+					u.Repo = pr.repo
+				}
+			}
+			snap.Unwoken = append(snap.Unwoken, u)
+		}
+	}
 	var gone []ProjectHealth
 	for _, key := range slices.Sorted(maps.Keys(s.public)) {
 		if s.projects[key] == nil {
 			gone = append(gone, s.public[key])
 		}
 	}
+	for _, repo := range slices.Sorted(maps.Keys(s.invalid)) {
+		if s.projects[repo] == nil { // else it still drains, and says so
+			gone = append(gone, ProjectHealth{Repo: repo, Reason: fmt.Sprintf("invalid marker: %.300s", s.invalid[repo]), Class: "setup", Unserved: true})
+		}
+	}
+	for _, repo := range slices.Sorted(maps.Keys(s.excluded)) {
+		if s.projects[repo] == nil {
+			gone = append(gone, ProjectHealth{Repo: repo, Reason: s.excluded[repo], Class: "arch", Unserved: true})
+		}
+	}
 	s.mu.Unlock()
+	snap.Starting = slots == nil
 	if slots != nil {
 		snap.Slots, snap.Free, snap.InUse, snap.Busy = slots.Cap(), s.free(slots), slots.InUse(), slots.Busy()
 	}
@@ -1088,6 +1191,8 @@ func (s *Supervisor) Snapshot() Snapshot {
 		snap.Projects = append(snap.Projects, pr.health())
 	}
 	snap.Projects = append(snap.Projects, gone...)
+	snap.Fleet = fleet(prs, s.deps.Clock.Now().Unix())
+	snap.Quota = s.deps.GitHub.Quota(s.deps.Clock.Now())
 	return snap
 }
 

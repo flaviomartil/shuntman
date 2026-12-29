@@ -114,6 +114,11 @@ func formatStatus(s supervisor.Snapshot) string {
 	if !s.Login {
 		login = "lost"
 	}
+	if s.Starting {
+		fmt.Fprintf(&b, "pool %s (%s) is starting: it has not read Docker or prepared the runner image yet, login %s\n",
+			clean(s.Version), clean(s.Commit), login)
+		return b.String()
+	}
 	fmt.Fprintf(&b, "pool %s (%s) on %s: docker %s, login %s, %d slots, %d in use",
 		clean(s.Version), clean(s.Commit), clean(s.Machine), docker, login, s.Slots, s.InUse)
 	if s.Jobs.Max > 0 {
@@ -123,6 +128,9 @@ func formatStatus(s supervisor.Snapshot) string {
 		fmt.Fprintf(&b, ", %s invalid", clean(s.Jobs.Error))
 	}
 	b.WriteByte('\n')
+	if q := s.Quota; q != nil && q.Left < q.Limit/5 {
+		fmt.Fprintf(&b, "GitHub requests: %d of %d left for this login until %s\n", q.Left, q.Limit, time.Unix(q.ResetUnix, 0).Format("15:04"))
+	}
 
 	name := func(p supervisor.ProjectHealth) string {
 		if p.DockerClass {
@@ -144,14 +152,36 @@ func formatStatus(s supervisor.Snapshot) string {
 		}
 		if !p.Healthy {
 			state = "unhealthy: " + clean(p.Reason)
+			if p.Class == "arch" {
+				state = "not served here: " + clean(p.Reason)
+			}
+		}
+		switch {
+		case p.Healthy && !p.DockerClass && !s.Docker:
+			state += ", but no job starts while Docker is down"
+		case p.NoNewJobs != "":
+			state += ", takes no new job: " + clean(p.NoNewJobs)
 		}
 		fmt.Fprintf(&b, "  %-*s  %s\n", width, name(p), state)
 		if p.Robosled != nil {
 			fmt.Fprintf(&b, "    robosled: %s\n", robosledLine(*p.Robosled))
 		}
+		if p.OrderError != "" {
+			fmt.Fprintf(&b, "    %s\n", clean(p.OrderError))
+		}
+		if e := p.Elsewhere; e != nil {
+			fmt.Fprintf(&b, "    a job that was waiting %s ago needs %s (%s), which this machine does not serve\n", time.Duration(e.SeenS)*time.Second, clean(e.Arch), clean(e.Label))
+		}
 		for _, j := range p.Stuck {
 			fmt.Fprintf(&b, "    queued %s: %s %s\n", time.Duration(j.QueuedS)*time.Second, clean(j.Job), clean(j.RunURL))
 		}
+	}
+	for _, u := range s.Unwoken {
+		of := ""
+		if u.Repo != "" {
+			of = " for " + clean(u.Repo)
+		}
+		fmt.Fprintf(&b, "runner %s%s, of an earlier pool, may still be parked: waking it failed and is tried again. To end it, cancel its job on GitHub, but only if no step after \"Set up runner\" has begun\n", clean(u.Runner), of)
 	}
 	if s.Redacted {
 		b.WriteString("reasons shown as classes only: the pool's health token could not be read; run shuntman status as the user the pool runs as\n")
@@ -162,7 +192,7 @@ func formatStatus(s supervisor.Snapshot) string {
 // offReasons words the reasons a robosled gate turns off. The reason itself
 // follows in parentheses, as /healthz carries it.
 var offReasons = map[string]string{
-	admit.ReasonTooOld:       "the installed robosled is too old for the budget",
+	admit.ReasonTooOld:       "robosled refused the pool's request; the pool's log has its message",
 	admit.ReasonNotInstalled: "no robosled was found, or it could not be run",
 	admit.ReasonStart:        "robosled could not be started",
 }

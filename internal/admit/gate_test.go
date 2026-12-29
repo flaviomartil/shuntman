@@ -1,14 +1,19 @@
 package admit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -128,6 +133,10 @@ type rig struct {
 	clock    *fakeClock
 	path     string
 	giveUp   chan time.Time // every Bind's GiveUp timer
+	noGrant  chan time.Time // every Bind's noGrantGrace timer
+
+	mu     sync.Mutex
+	timers []time.Duration // every timer asked for, in order
 }
 
 // newRig builds a gate whose robosled is a file in a temporary directory.
@@ -137,7 +146,7 @@ func newRig(t *testing.T) *rig {
 	if err := os.WriteFile(path, []byte("v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{robosled: newFakeRobosled(), clock: &fakeClock{t: time.Unix(1_800_000_000, 0)}, path: path, giveUp: make(chan time.Time)}
+	r := &rig{robosled: newFakeRobosled(), clock: &fakeClock{t: time.Unix(1_800_000_000, 0)}, path: path, giveUp: make(chan time.Time), noGrant: make(chan time.Time)}
 	r.gate = New(Config{
 		Robosled: path,
 		Label:    "alpha:docker-vm",
@@ -146,13 +155,26 @@ func newRig(t *testing.T) *rig {
 		Start:    r.robosled.start,
 		Clock:    r.clock.now,
 		After: func(d time.Duration) <-chan time.Time {
-			if d != GiveUp {
-				panic(d)
+			r.mu.Lock()
+			r.timers = append(r.timers, d)
+			r.mu.Unlock()
+			switch d {
+			case GiveUp:
+				return r.giveUp
+			case noGrantGrace:
+				return r.noGrant
 			}
-			return r.giveUp
+			panic(d)
 		},
 	})
 	return r
+}
+
+// asked reports whether exactly the timers want were asked for.
+func (r *rig) asked(want ...time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Equal(r.timers, want)
 }
 
 // bind runs Bind in the background; its answer arrives on the channel.
@@ -376,14 +398,56 @@ func TestFailedRequestRunsUnbudgeted(t *testing.T) {
 	}
 }
 
+// onWrite is a log writer that calls itself on each line.
+type onWrite func()
+
+func (f onWrite) Write(b []byte) (int, error) { f(); return len(b), nil }
+
+// A runner that ends while its request is being given up leaves nothing in
+// the health, whichever way the request failed: its Unbind has run already
+// and none comes later. Here it ends at the log line, just before the record.
+// Mutation: recording it without a look at its context.
+func TestARunnerThatEndedIsNotRecorded(t *testing.T) {
+	for name, fail := range map[string]func(*rig, *fakeProc){
+		"exit 75":        func(_ *rig, p *fakeProc) { p.end(75) },
+		"the grace":      func(r *rig, p *fakeProc) { close(p.admitted); r.noGrant <- time.Time{} },
+		"a failed start": nil,
+	} {
+		r := newRig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		logged := false // read only after Bind
+		r.gate.log = slog.New(slog.NewTextHandler(onWrite(func() {
+			logged = true
+			cancel()
+			r.gate.Unbind("r1")
+		}), nil))
+		if fail == nil {
+			r.robosled.err = syscall.EAGAIN
+		}
+		got := r.bind(ctx, "r1")
+		if fail != nil {
+			fail(r, r.robosled.next(t))
+		}
+		answer(t, got)
+		if h := r.gate.Health(); !logged || h != (Health{State: "idle"}) {
+			t.Errorf("%s: logged %v, health %+v; want the line, and nothing held", name, logged, h)
+		}
+	}
+}
+
 // Mutation: treating 64 like any other exit (no latch, a child per Bind)
 // turns it red.
 func TestUsageExitLatchesUnbudgeted(t *testing.T) {
 	r := newRig(t)
+	var logs bytes.Buffer // read only after Bind
+	r.gate.log = slog.New(slog.NewTextHandler(&logs, nil))
 	got := r.bind(context.Background(), "r1")
 	r.robosled.next(t).end(64)
 	if !answer(t, got) {
 		t.Fatal("Bind = false after exit 64")
+	}
+	if !strings.Contains(logs.String(), "robosled exited 64: it refused the pool's request") {
+		t.Fatalf("logged %q, want the refusal and no guess at its cause", logs.String())
 	}
 	if r.gate.Budgeted() {
 		t.Fatal("Budgeted() = true after exit 64")
@@ -399,6 +463,55 @@ func TestUsageExitLatchesUnbudgeted(t *testing.T) {
 	}
 }
 
+// A child that closes stdout without a grant and stays alive holds nobody:
+// the runner's end, Stop and GiveUp still end Bind, and past noGrantGrace the
+// runner is woken without the budget, which the log says. The child is
+// withdrawn. Mutation: waiting for the child's exit alone turns it red.
+func TestAChildThatNeverGrantsNorExitsIsWithdrawn(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		end  func(*rig, context.CancelFunc)
+		want bool
+	}{
+		{"the runner ended", func(_ *rig, cancel context.CancelFunc) { cancel() }, false},
+		{"Stop", func(r *rig, _ context.CancelFunc) { r.gate.Stop() }, true},
+		{"GiveUp", func(r *rig, _ context.CancelFunc) { r.giveUp <- time.Time{} }, false},
+		{"the grace", func(r *rig, _ context.CancelFunc) { r.noGrant <- time.Time{} }, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			var logs bytes.Buffer // read only after Bind
+			r.gate.log = slog.New(slog.NewTextHandler(&logs, nil))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			got := r.bind(ctx, "r1")
+			p := r.robosled.next(t)
+			// A request that waits has its 6 hours alone; the 30 seconds start
+			// once no grant can come, and the 6 hours do not start again.
+			stillWaiting(t, got)
+			if !r.asked(6 * time.Hour) {
+				t.Fatal("a request that waits has another timer than its 6 hours")
+			}
+			close(p.admitted)
+			stillWaiting(t, got)
+			if !r.asked(6*time.Hour, 30*time.Second) {
+				t.Fatal("once no grant can come, want 30 seconds more and the same 6 hours")
+			}
+			go c.end(r, cancel)
+			if v := answer(t, got); v != c.want {
+				t.Fatalf("Bind = %v, want %v", v, c.want)
+			}
+			if w, _ := p.counts(); w != 1 {
+				t.Fatalf("withdrawn %d times, want 1", w)
+			}
+			if c.name == "the grace" && (r.gate.Health().LastUnbudgeted != "no grant" || !strings.Contains(logs.String(), "reason=\"no grant\"")) {
+				t.Fatalf("health %+v, logged %q; want the reason in both", r.gate.Health(), logs.String())
+			}
+			p.done <- 130
+		})
+	}
+}
+
 // Mutation: returning false on a start error turns it red.
 func TestStartFailureIsUnbudgeted(t *testing.T) {
 	for _, c := range []struct {
@@ -406,7 +519,9 @@ func TestStartFailureIsUnbudgeted(t *testing.T) {
 		reason string
 	}{
 		{&fs.PathError{Op: "fork/exec", Path: "/x/robosled", Err: fs.ErrNotExist}, ReasonNotInstalled},
-		{errors.New("too many open files"), ReasonStart},
+		{&fs.PathError{Op: "fork/exec", Path: "/x/robosled", Err: fs.ErrPermission}, ReasonStart},
+		{&fs.PathError{Op: "fork/exec", Path: "/x/robosled", Err: syscall.ENOEXEC}, ReasonStart},
+		{errors.New("bad CPU type in executable"), ReasonStart}, // any error not known to pass
 	} {
 		r := newRig(t)
 		r.robosled.err = c.err
@@ -422,6 +537,30 @@ func TestStartFailureIsUnbudgeted(t *testing.T) {
 	}
 }
 
+// A start that fails for want of descriptors, processes or memory costs that
+// runner its budget, not the class: the next one asks robosled again.
+// Mutation: latching on every start error.
+func TestTransientStartFailureCostsOneRunner(t *testing.T) {
+	for _, cause := range []error{syscall.EMFILE, syscall.ENFILE, syscall.EAGAIN, syscall.ENOMEM} {
+		r := newRig(t)
+		var logs bytes.Buffer // read only after Bind
+		r.gate.log = slog.New(slog.NewTextHandler(&logs, nil))
+		r.robosled.err = &fs.PathError{Op: "fork/exec", Path: "/x/robosled", Err: cause}
+		if !answer(t, r.bind(context.Background(), "r1")) || !strings.Contains(logs.String(), cause.Error()) {
+			t.Fatalf("%v: Bind = false, or no cause in %q", cause, logs.String())
+		}
+		if h := r.gate.Health(); h.State != "held" || h.Unbudgeted != 1 || h.LastUnbudgeted != ReasonStart {
+			t.Fatalf("%v: health = %+v, want r1 alone without the budget", cause, h)
+		}
+		r.robosled.err = nil
+		got := r.bind(context.Background(), "r2")
+		r.robosled.next(t).admit(Grant{Hold: "h"})
+		if !answer(t, got) || r.gate.Health().Unbudgeted != 1 {
+			t.Fatalf("%v: health = %+v, want r2 within the budget", cause, r.gate.Health())
+		}
+	}
+}
+
 func TestLatchClearsOnNewBinary(t *testing.T) {
 	r := newRig(t)
 	got := r.bind(context.Background(), "r1")
@@ -432,6 +571,10 @@ func TestLatchClearsOnNewBinary(t *testing.T) {
 	}
 	if err := os.WriteFile(r.path, []byte("v2, a newer robosled"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	// The health sees the change itself, before any runner asks.
+	if h := r.gate.Health(); h.State != "idle" || h.Reason != "" {
+		t.Fatalf("health = %+v after the binary changed, want idle", h)
 	}
 	if !r.gate.Budgeted() {
 		t.Fatal("Budgeted() = false after the binary changed")
@@ -551,6 +694,8 @@ func TestHealthPrecedence(t *testing.T) {
 }
 
 func TestStartProcReadsTheLine(t *testing.T) {
+	var logs bytes.Buffer // read only after a child's Done
+	log := slog.New(slog.NewTextHandler(&logs, nil))
 	dir := t.TempDir()
 	script := func(name, body string) string {
 		p := filepath.Join(dir, name)
@@ -559,8 +704,8 @@ func TestStartProcReadsTheLine(t *testing.T) {
 		}
 		return p
 	}
-	hold := script("hold", `echo '{"hold":"h-1","unbudgeted":""}'; cat >/dev/null`)
-	p, err := StartProc(hold, []string{"run", "--", "/x/pool", "hold"})
+	hold := script("hold", `echo a note >&2; echo '{"hold":"h-1","unbudgeted":""}'; cat >/dev/null; exit 3`)
+	p, err := StartProc(log)(hold, []string{"run", "--", "/x/pool", "hold"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,15 +725,18 @@ func TestStartProcReadsTheLine(t *testing.T) {
 	p.Close()
 	select {
 	case s := <-p.Done():
-		if s != 0 {
-			t.Fatalf("exit %d after Close, want 0", s)
+		if s != 3 {
+			t.Fatalf("exit %d after Close, want the command's 3", s)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hold did not end within 5s of Close")
 	}
+	if logs.Len() != 0 {
+		t.Fatalf("an admitted request logged %q", logs.String())
+	}
 
-	old := script("old", "exit 64")
-	p, err = StartProc(old, nil)
+	old := script("old", "echo 'unknown flag: --age' >&2; exit 64")
+	p, err = StartProc(log)(old, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,6 +750,46 @@ func TestStartProcReadsTheLine(t *testing.T) {
 	}
 	if s := <-p.Done(); s != 64 {
 		t.Fatalf("exit %d, want 64", s)
+	}
+	// robosled's own reason reaches the pool's log. Mutation: dropping stderr.
+	if l := logs.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "unknown flag: --age") || !strings.Contains(l, "status=64") {
+		t.Fatalf("a refused request logged %q, want robosled's message", l)
+	}
+}
+
+// A withdrawn request logs nothing; a child that ignores the withdrawal is
+// killed after withdrawGrace, and a child of its own that waits on the
+// request's stdin ends with it. Mutation: no kill leaves it running, as does
+// a stdin left open; logging exit 130 logs a withdrawal.
+func TestWithdrawEndsTheChild(t *testing.T) {
+	defer func(d time.Duration) { withdrawGrace = d }(withdrawGrace)
+	withdrawGrace = 200 * time.Millisecond
+	for trap, want := range map[string]int{
+		"trap 'exit 130' INT": 130,
+		"trap : INT":          -1,
+		"trap : INT; exec 3<&0; cat <&3 >/dev/null &": -1, // cat keeps stdin and stderr
+	} {
+		var logs bytes.Buffer // read only after Done
+		path := filepath.Join(t.TempDir(), "robosled")
+		script := "#!/bin/sh\n" + trap + "\necho waiting >&2\nexec >/dev/null\nwhile :; do sleep 0.05; done\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p, err := StartProc(slog.New(slog.NewTextHandler(&logs, nil)))(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-p.Admitted() // closed with stdout, no line read: the trap is set
+		p.Withdraw()
+		select {
+		case s := <-p.Done():
+			if s != want || logs.Len() != 0 {
+				t.Errorf("%s: exit %d, logged %q; want %d and nothing", trap, s, logs.String(), want)
+			}
+		case <-time.After(3 * time.Second):
+			_ = p.(*proc).cmd.Process.Kill()
+			t.Errorf("%s: the child outlived its withdrawal", trap)
+		}
 	}
 }
 
@@ -656,5 +844,104 @@ func TestStartCancelsOrphanedRequests(t *testing.T) {
 	New(Config{Robosled: path, Label: "alpha:docker-vm"})
 	if b, _ := os.ReadFile(cancelled); string(b) != "1-a\n4-d\n" {
 		t.Fatalf("cancelled %q, want 1-a and 4-d", b)
+	}
+}
+
+// trimRig is a gate with TrimTo whose robosled is a script that records each
+// trim and then runs body.
+func trimRig(t *testing.T, body string) (r *rig, trims func() string, logs func() string) {
+	t.Helper()
+	r = newRig(t)
+	dir := filepath.Dir(r.path)
+	script := "#!/bin/sh\n[ \"$1\" = trim ] || exit 0\necho \"$*\" >> " + dir + "/trims\n" + body + "\n"
+	if err := os.WriteFile(r.path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	r.gate.cfg.TrimTo = "2G"
+	r.gate.log = slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, nil))
+	return r, func() string { b, _ := os.ReadFile(dir + "/trims"); return string(b) },
+		func() string { mu.Lock(); defer mu.Unlock(); return buf.String() }
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(b)
+}
+
+// An admitted request's reservation is lowered once, by its hold id. One
+// robosled ran outside the budget reserves nothing, and is not. Mutation:
+// trimming every grant trims the unbudgeted one.
+func TestAdmittedReservationIsLowered(t *testing.T) {
+	r, trims, logs := trimRig(t, "")
+	for _, g := range []Grant{{Hold: "h-0", Unbudgeted: "degraded"}, {Hold: "h-1"}} {
+		got := r.bind(context.Background(), "runner-"+g.Hold)
+		r.robosled.next(t).admit(g)
+		if !answer(t, got) {
+			t.Fatalf("Bind = false for %+v", g)
+		}
+	}
+	eventually(t, "the trim", func() bool { return trims() != "" })
+	time.Sleep(50 * time.Millisecond)
+	if got := trims(); got != "trim h-1 --to 2G\n" || strings.Contains(logs(), "lowering") {
+		t.Fatalf("trims %q, logs %q; want h-1's alone", got, logs())
+	}
+}
+
+// Trims that keep failing are logged once, not once per job, until one
+// succeeds, and change nothing for the runners, which keep their holds. Mutation: closing the hold
+// on a failed trim, or a warning for each.
+func TestFailedTrimKeepsTheHold(t *testing.T) {
+	r, trims, logs := trimRig(t, "[ -e \"$0.ok\" ] || { echo 'trim: no such command' >&2; exit 64; }")
+	for i, warnings := range []int{1, 1, 1, 2} { // the third trim succeeds
+		runner := fmt.Sprintf("r%d", i+1)
+		_ = os.Remove(r.path + ".ok")
+		if i == 2 {
+			if err := os.WriteFile(r.path+".ok", nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := r.bind(context.Background(), runner)
+		p := r.robosled.next(t)
+		p.admit(Grant{Hold: "h-" + runner})
+		if !answer(t, got) {
+			t.Fatal("Bind = false")
+		}
+		eventually(t, "the trim", func() bool { return strings.Contains(trims(), "h-"+runner) })
+		time.Sleep(100 * time.Millisecond) // its failure would be logged by now
+		if _, closed := p.counts(); closed != 0 || strings.Count(logs(), "trim: no such command") != warnings {
+			t.Fatalf("%s: closed %d, logs %q; want the hold kept and %d warnings in all", runner, closed, logs(), warnings)
+		}
+	}
+	if h := r.gate.Health(); h.State != "held" || h.Held != 4 || h.Unbudgeted != 0 {
+		t.Fatalf("health %+v, want held within the budget", h)
+	}
+}
+
+// A job that ends while its trim still runs takes the trim with it, and that
+// is no failure. Mutation: a trim that outlives Unbind is logged as failed.
+func TestUnbindEndsTheTrim(t *testing.T) {
+	r, _, logs := trimRig(t, "echo $$ >> \"$0.pid\"; exec sleep 5")
+	got := r.bind(context.Background(), "r1")
+	r.robosled.next(t).admit(Grant{Hold: "h-1"})
+	answer(t, got)
+	var pid int
+	eventually(t, "the trim runs", func() bool {
+		b, _ := os.ReadFile(r.path + ".pid")
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		return pid > 0
+	})
+	r.gate.Unbind("r1")
+	eventually(t, "the trim gone", func() bool { return syscall.Kill(pid, 0) != nil })
+	time.Sleep(50 * time.Millisecond)
+	if strings.Contains(logs(), "lowering") {
+		t.Fatalf("logged %q for a job that ended", logs())
 	}
 }

@@ -84,6 +84,10 @@ code gives them nothing they lack. What the variable gives them is routing:
   hours) instead of falling back to the hosted label.
 - With the `local-label` input, a different target. A heartbeat routes jobs to whatever self-hosted
   runner serves that label, which may be another machine than the one you meant.
+- A delay. The pool reads these variables and the machine order in `SHUNTMAN_ORDER`, and leaves
+  container jobs to another machine that reports free slots. A forged order, or a forged heartbeat for as
+  long as it is renewed (it counts for 240 seconds), can hold machines back; neither adds a machine or a
+  repository, nor makes a machine run anything.
 
 `route/heartbeat.sh`, the heartbeat for runners that are not this pool, runs unattended with a token:
 give it a fine-grained one limited to that one repository, with *Variables: read and write*, never
@@ -143,7 +147,8 @@ would need root inside the job container or a host firewall, and is out of scope
 What a job reads from `/healthz` is the redacted body: the pool's state, the repositories it serves,
 whether each is healthy, and a fixed class for why one is not (`setup`, `image`, `preflight`, …). The
 reasons themselves can quote another project's build or preflight output, so they, the image
-references and the names of stuck jobs go only to a request that carries the pool's health token.
+references, the names of stuck jobs, the runners of an earlier pool that could not be woken, why a
+repository takes no new job, which can name another machine, and why a machine order is not known to be published go only to a request that carries the pool's health token.
 The pool writes a new random token at each start to `health-<port>.token` (mode 0600) in
 `~/Library/Application Support/shuntman` on macOS and `~/.local/share/shuntman` on Linux,
 which `shuntman status` reads and no job can. On Linux, and under WSL2 with NAT networking, with rootful
@@ -181,11 +186,16 @@ is usually on the host's root filesystem, so a job that fills it fills the host,
 
 ## Residual risk: the JIT configuration on the same UID
 
-The just-in-time runner configuration reaches the runner as a command-line argument, and the runner
+The just-in-time runner configuration reaches the runner in an environment variable, and the runner
 decodes it into credential files (`.runner`, `.credentials` and the key file) under its runner root,
-`/tmp/runner`, which is writable by the job's user. A job step running as that same user can read
-the argv of the runner process and those files. The configuration is single-use and the runner is
-ephemeral, which bounds the impact: it cannot be replayed once the job ends.
+`/tmp/runner`, which is writable by the job's user. The runner does not pass the variable on to a
+job's steps, but a step running as that same user can read the environment of the runner's processes
+and those files. The configuration is single-use and the runner is ephemeral, which bounds the
+impact: it cannot be replayed once the job ends.
+
+On a Linux host the runner's processes are the host's own. Other accounts cannot read their
+environment, but root, members of the `docker` group and an account with the job user's UID can. A
+host shared with untrusted users is not supported.
 
 ## Reporting
 

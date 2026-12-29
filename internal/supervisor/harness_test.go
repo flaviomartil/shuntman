@@ -93,9 +93,10 @@ type fakeDocker struct {
 	// removeHang makes every ContainerRemove wait for its context to end.
 	removeHang bool
 	// execs records each exec's container and command; execExit is the exit
-	// status every exec reports.
+	// status a container's execs report.
 	execs    []string
-	execExit int
+	execExit map[string]int
+	execHold chan struct{} // if set, every exec waits until it is closed
 }
 
 func (f *fakeDocker) ExecCreate(_ context.Context, id string, o client.ExecCreateOptions) (client.ExecCreateResult, error) {
@@ -105,14 +106,21 @@ func (f *fakeDocker) ExecCreate(_ context.Context, id string, o client.ExecCreat
 	return client.ExecCreateResult{ID: id}, nil
 }
 
-func (f *fakeDocker) ExecStart(context.Context, string, client.ExecStartOptions) (client.ExecStartResult, error) {
+func (f *fakeDocker) ExecStart(ctx context.Context, _ string, _ client.ExecStartOptions) (client.ExecStartResult, error) {
+	if f.execHold != nil {
+		select {
+		case <-f.execHold:
+		case <-ctx.Done():
+			return client.ExecStartResult{}, ctx.Err()
+		}
+	}
 	return client.ExecStartResult{}, nil
 }
 
-func (f *fakeDocker) ExecInspect(context.Context, string, client.ExecInspectOptions) (client.ExecInspectResult, error) {
+func (f *fakeDocker) ExecInspect(_ context.Context, id string, _ client.ExecInspectOptions) (client.ExecInspectResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return client.ExecInspectResult{ExitCode: f.execExit}, nil
+	return client.ExecInspectResult{ExitCode: f.execExit[id]}, nil
 }
 
 func (f *fakeDocker) execed() []string {
@@ -443,6 +451,9 @@ type fakeGitHub struct {
 	// counts the calls by repository.
 	variables func(full string) (map[string]string, error)
 	varReads  map[string]int
+	// varSets are the values SetVariable set, "repo name=value", in turn.
+	varSets []string
+	setErr  error // what SetVariable answers
 	// edits counts edit calls; the listing gives it as every repository's
 	// pushed_at, so an edit is a push that discovery's cache sees.
 	edits int
@@ -462,6 +473,23 @@ func (g *fakeGitHub) Variables(_ context.Context, full string) (map[string]strin
 		return nil, nil
 	}
 	return f(full)
+}
+
+func (g *fakeGitHub) SetVariable(_ context.Context, full, name, value string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.varSets = append(g.varSets, full+" "+name+"="+value)
+	return g.setErr
+}
+
+func (g *fakeGitHub) Quota(now time.Time) *github.Quota {
+	return &github.Quota{Limit: 5000, Left: 7, ResetUnix: now.Add(time.Hour).Unix()}
+}
+
+func (g *fakeGitHub) sets() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.varSets)
 }
 
 func (g *fakeGitHub) reads(full string) int {

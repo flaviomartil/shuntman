@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -579,7 +580,7 @@ func TestABuildWaitingForALaunchOffersNoFreeSlot(t *testing.T) {
 	h.eventually("only the launch's slot offered", func() bool {
 		pr.mu.Lock()
 		defer pr.mu.Unlock()
-		return pr.advertised == 1
+		return pr.sets[0].advertised == 1
 	})
 }
 
@@ -1016,6 +1017,27 @@ func TestADrainsFailedDeleteKeepsTheSlot(t *testing.T) {
 	}
 }
 
+// A parked VM that can be neither woken nor deleted while the pool stops may
+// still run: the drain records it. Mutation: a stop that releases its runner
+// unremoved leaves the drain nothing to find.
+func TestADrainRecordsAParkedVMItCannotDelete(t *testing.T) {
+	h := newHarness(t, 2, 1000, "alpha")
+	h.withDocker("alpha")
+	h.withRobosled(roomy)
+	h.start()
+	h.eventually("alpha's docker class healthy", func() bool { return h.dockerHealthy(alphaRepo) })
+	h.actions.Assign(alphaDockerSet, 1)
+	h.robosled.next(t)
+	h.eventually("the VM runs, parked", func() bool { return len(h.lima.running()) == 1 })
+	job := testJobName(h.lima.running()[0])
+	h.lima.set(func(f *fakeLima) {
+		f.fail = "shell " + job + " -- sudo -u runner -H /opt/shuntman/park.sh"
+		f.failAlso = "delete --force " + testJobPrefix
+	})
+	h.cancel()
+	h.eventually("the leak recorded", func() bool { return h.sup.vmLeakErr() != nil })
+}
+
 // A runner's own error (text the job wrote) never becomes the class's reason.
 func TestARunnersErrorIsNotTheReason(t *testing.T) {
 	h := newHarness(t, 2, 1000, "alpha")
@@ -1134,7 +1156,7 @@ func (h *harness) withRobosled(status string) (set func(string)) {
 	}
 	set(status)
 	h.robosledPath = dir + "/robosled"
-	if err := os.WriteFile(h.robosledPath, []byte("#!/bin/sh\n[ \"$1\" = status ] && cat "+dir+"/status.json\n"), 0o755); err != nil {
+	if err := os.WriteFile(h.robosledPath, []byte("#!/bin/sh\ncase $1 in status) cat "+dir+"/status.json ;; trim) echo \"$*\" >> "+dir+"/trims ;; esac\n"), 0o755); err != nil {
 		h.t.Fatal(err)
 	}
 	h.robosled.AutoAdmit = false
@@ -1209,6 +1231,32 @@ func TestAssignedJobCarriesItsQueueTime(t *testing.T) {
 	}
 }
 
+// A container's reservation is lowered once robosled admitted it, since its
+// memory is Docker's and robosled reads that itself; a docker VM's is not. The
+// next request still asks for a job's whole share, and the room given back
+// offers no slot beyond the pool's own. Mutation: a TrimTo for both classes.
+func TestOnlyContainerReservationsAreLowered(t *testing.T) {
+	h := gatedHarness(t, 1)
+	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
+	h.actions.Assign(alphaDockerSet, 1)
+	h.robosled.next(t).admit(admit.Grant{Hold: "h-vm"})
+	h.eventually("the VM held", func() bool { return h.robosledOf(alphaRepo).Held == 1 })
+	h.actions.Assign(alphaSet, 1)
+	h.robosled.next(t).admit(admit.Grant{Hold: "h-1"})
+	trims := func() string { b, _ := os.ReadFile(filepath.Dir(h.robosledPath) + "/trims"); return string(b) }
+	h.eventually("the container's trim", func() bool { return trims() != "" })
+	if got := trims(); got != "trim h-1 --to 2G\n" {
+		t.Fatalf("trims %q, want the container's alone", got)
+	}
+	if f := h.sup.Snapshot().Free; f != 1 {
+		t.Fatalf("free %d of 2 slots with one job and room for many, want 1", f)
+	}
+	h.actions.Assign(alphaSet, 1)
+	if args, want := h.robosled.next(t).args, fmt.Sprintf("%dM", h.sup.memoryPerJob()>>20); !slices.Contains(args, want) {
+		t.Fatalf("the next request %q does not ask for %s", args, want)
+	}
+}
+
 // The container class with robosled parks its runner, labelled, and the
 // admission wakes it; the job keeps its hold until the container exits.
 func TestAdmissionWakesTheRunner(t *testing.T) {
@@ -1233,7 +1281,8 @@ func TestAdmissionWakesTheRunner(t *testing.T) {
 	h.eventually("the hold closed at the exit", func() bool { _, closed := req.counts(); return closed == 1 })
 }
 
-// 70 wakes the runner without the budget; 64 latches the gate and wakes it.
+// 70 wakes the runner without the budget; 64 latches the gate and wakes every
+// parked runner, the one still waiting too.
 func TestFailOpenWakesParkedRunners(t *testing.T) {
 	h, _ := containerGated(t, 10)
 	h.actions.Assign(alphaSet, 1)
@@ -1242,11 +1291,15 @@ func TestFailOpenWakesParkedRunners(t *testing.T) {
 		p, _ := h.health(alphaRepo)
 		return len(h.docker.execed()) == 1 && p.Robosled.Unbudgeted == 1
 	})
-	h.actions.Assign(alphaSet, 1)
+	h.docker.exitAll()
+	h.actions.ClearBusy()
+	h.eventually("both slots free", func() bool { return h.sup.Snapshot().InUse == 0 })
+	h.actions.Assign(alphaSet, 2)
+	h.robosled.next(t)
 	h.robosled.next(t).end(64)
-	h.eventually("woken, latched", func() bool {
+	h.eventually("both woken, latched", func() bool {
 		p, _ := h.health(alphaRepo)
-		return len(h.docker.execed()) == 2 && p.Robosled.State == "unbudgeted"
+		return len(h.docker.execed()) == 3 && p.Robosled.State == "unbudgeted"
 	})
 }
 
@@ -1288,8 +1341,75 @@ func TestRestartWakesOnlyParkedSurvivors(t *testing.T) {
 	h.docker.add(survivorB, labelled(survivorB, "alpha"))
 	h.start()
 	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
+	h.eventually("a wake", func() bool { return len(h.docker.execed()) > 0 })
 	if e := h.docker.execed(); !slices.Equal(e, []string{survivorA + " /opt/shuntman/park.sh --wake"}) {
 		t.Fatalf("execs %v, want the parked survivor's alone", e)
+	}
+}
+
+// A wake that fails is tried again until it succeeds or the runner ends, and
+// the runner is never removed: one woken before the restart has the label too,
+// and runs its job. Mutations: one try; no end at a success, or at the
+// runner's exit; removing the runner. The state names it until then, and so
+// does a stop. Mutations: naming one that is woken, or one before a wake failed.
+func TestAParkedSurvivorIsWokenUntilItWorks(t *testing.T) {
+	const failing = "shuntman-uuuuuuuuuuuu"
+	h := newHarness(t, 3, 100, "alpha")
+	h.docker.execExit = map[string]int{survivorA: 1, survivorB: 1, failing: 1}
+	h.docker.execHold = make(chan struct{})
+	for _, name := range []string{survivorA, survivorB, failing} {
+		l := labelled(name, "alpha")
+		l[runner.LabelPark] = "1"
+		h.docker.add(name, l)
+	}
+	wakes := func(name string) (n int) {
+		for _, e := range h.docker.execed() {
+			if strings.HasPrefix(e, name+" ") {
+				n++
+			}
+		}
+		return n
+	}
+	h.start()
+	h.eventually("the first wakes under way", func() bool { return h.healthy(alphaRepo) && len(h.docker.execed()) == 3 })
+	if u := h.sup.Snapshot().Unwoken; len(u) != 0 {
+		t.Fatalf("unwoken %v before any wake failed", u)
+	}
+	close(h.docker.execHold)
+	h.eventually("each tried again", func() bool { return wakes(survivorA) > 2 && wakes(survivorB) > 2 && wakes(failing) > 2 })
+	if u := h.sup.Snapshot().Unwoken; !slices.Equal(u, []UnwokenRunner{{survivorA, alphaRepo}, {survivorB, alphaRepo}, {failing, alphaRepo}}) {
+		t.Fatalf("unwoken %v, want all three", u)
+	}
+
+	h.docker.mu.Lock()
+	h.docker.execExit[survivorA] = 0
+	h.docker.mu.Unlock()
+	h.docker.exit(survivorB)
+	h.eventually("one woken, one gone", func() bool {
+		return h.logged(`it runs without the memory budget" runner=`+survivorA) && !h.sup.survivorNames()[survivorB]
+	})
+	// A try of B's may be under way.
+	a, b, f := wakes(survivorA), wakes(survivorB)+1, wakes(failing)
+	h.eventually("the third still tried", func() bool { return wakes(failing) > f+3 })
+	if na, nb := wakes(survivorA), wakes(survivorB); na != a || nb > b {
+		t.Fatalf("%d tries after the wake and %d after the exit, want none", na-a, nb-b+1)
+	}
+	if !h.docker.has(survivorA) || !h.docker.has(failing) {
+		t.Fatal("a survivor was removed")
+	}
+	if l := h.linesWith("waking a parked runner of the previous run"); len(l) != 3 {
+		t.Fatalf("%d warnings, want one for each: %q", len(l), l)
+	}
+	if u := h.sup.Snapshot().Unwoken; !slices.Equal(u, []UnwokenRunner{{failing, alphaRepo}}) {
+		t.Fatalf("unwoken %v, want the third alone", u)
+	}
+
+	h.cancel()
+	if err := h.wait(defaultWait); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if l := h.linesWith("stopping beside a runner"); len(l) != 1 || !strings.Contains(l[0], "runner="+failing) {
+		t.Fatalf("the stop names %q, want the third runner", l)
 	}
 }
 
@@ -1300,6 +1420,31 @@ func TestFreeWithRobosled(t *testing.T) {
 	h.eventually("one job's room", func() bool { return h.sup.Snapshot().Free == 1 })
 	set(`{"mem":{"admits_mib":0}}`)
 	h.eventually("no room", func() bool { return h.sup.Snapshot().Free == 0 })
+}
+
+// A robosled that refuses the pool's request, while its status still reads,
+// takes no room for the runners that run without it: neither the one its
+// refusal wakes, nor one started unparked after it. Mutation: counting only the
+// runners the gate holds.
+func TestFreeWithARobosledThatRefusesRequests(t *testing.T) {
+	h := newHarness(t, 3, 10, "alpha")
+	set := h.withRobosled(roomy)
+	h.start()
+	h.eventually("alpha healthy", func() bool { return h.healthy(alphaRepo) })
+	set(fmt.Sprintf(`{"mem":{"admits_mib":%d}}`, h.sup.memoryPerJob()>>20))
+	h.eventually("one job's room", func() bool { return h.sup.Snapshot().Free == 1 })
+	h.actions.Assign(alphaSet, 1)
+	h.robosled.next(t).end(64)
+	oneMoreBeside := func(n int) {
+		t.Helper()
+		h.eventually(fmt.Sprintf("room for one more beside %d", n), func() bool {
+			s := h.sup.Snapshot()
+			return s.InUse == n && s.Free == 1
+		})
+	}
+	oneMoreBeside(1)
+	h.actions.Assign(alphaSet, 1)
+	oneMoreBeside(2)
 }
 
 // A failed read keeps the last value for 60 s, then the standalone free
@@ -1316,6 +1461,15 @@ func TestAdmitsReadFailureDoesNotLatch(t *testing.T) {
 	h.eventually("standalone", func() bool { return h.sup.Snapshot().Free == 2 })
 	if p, _ := h.health(alphaRepo); p.Robosled.State == "unbudgeted" {
 		t.Fatalf("latched: %+v", *p.Robosled)
+	}
+	// Dozens of reads failed, for two causes: one line says why the cap is off,
+	// and one that it is back.
+	set("not json")
+	time.Sleep(300 * time.Millisecond) // 30 s of the pool's
+	set(roomy)
+	h.eventually("the recovery logged", func() bool { return h.logged("reading robosled's status again") })
+	if l := h.linesWith("reading robosled's status failed"); len(l) != 1 || !strings.Contains(l[0], "mem.admits_mib") {
+		t.Fatalf("failure lines %q, want one with its cause", l)
 	}
 }
 

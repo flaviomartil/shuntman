@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Write a PyPI wheel for each release archive: the archive's own binary, so pip, pipx and uv
-install the binary the release attested.
+"""Write a PyPI wheel for each of a release's archives, one per platform: the archive's own
+binary, so pip, pipx and uv install the binary the release attested.
 
 Usage: python3 -I scripts/wheel.py OUT_DIR shuntman_<version>_<system>.tar.gz...
 
 The wheel puts `shuntman` in the environment's scripts directory and carries the archive's license
-file. The Linux binaries are static (CGO_ENABLED=0), so one wheel serves glibc and musl systems; a
+files. The Linux binaries are static (CGO_ENABLED=0), so one wheel serves glibc and musl systems; a
 macOS wheel's tag names the oldest macOS that the binary itself declares. Python standard library
 only.
 """
@@ -34,7 +34,26 @@ This package holds the `shuntman` binary of the GitHub release v{version}, taken
 own checksummed archive. `uvx shuntman version` runs it; the pool itself is installed with
 `install.sh`, as the README at https://github.com/shuntman/shuntman says.
 """
-LICENSES = ["LICENSE"]
+LICENSES = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
+CLASSIFIERS = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Go",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Distributed Computing",
+]
+KEYWORDS = [
+    "github-actions",
+    "self-hosted-runner",
+    "ci",
+    "continuous-integration",
+    "docker",
+    "homelab",
+    "wsl2",
+]
 
 
 def digest(data):
@@ -71,9 +90,14 @@ def wheel(archive, out_dir):
     metadata = "".join(
         [
             "Metadata-Version: 2.4\nName: shuntman\n",
-            f"Version: {version}\nSummary: {SUMMARY}\nLicense-Expression: MIT\n",
+            f"Version: {version}\nSummary: {SUMMARY}\nLicense-Expression: MIT AND Apache-2.0 AND BSD-3-Clause\n",
             "".join(f"License-File: {name}\n" for name in LICENSES),
+            "".join(f"Classifier: {name}\n" for name in CLASSIFIERS),
+            f"Keywords: {','.join(KEYWORDS)}\n",
+            "Project-URL: Homepage, https://github.com/shuntman/shuntman\n",
             "Project-URL: Source, https://github.com/shuntman/shuntman\n",
+            "Project-URL: Changelog, https://github.com/shuntman/shuntman/releases\n",
+            "Project-URL: Issues, https://github.com/shuntman/shuntman/issues\n",
             "Description-Content-Type: text/markdown\n\n",
             DESCRIPTION.format(summary=SUMMARY, version=version),
         ]
@@ -103,6 +127,9 @@ def wheel(archive, out_dir):
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)
+    for system in PLATFORMS:
+        if not any(archive.endswith(f"_{system}.tar.gz") for archive in sys.argv[2:]):
+            sys.exit(f"wheel.py: no archive for {system}")
     os.makedirs(sys.argv[1], exist_ok=True)
     for archive in sys.argv[2:]:
         wheel(archive, sys.argv[1])

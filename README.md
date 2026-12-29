@@ -1,6 +1,7 @@
 <h1 align="center">
   <img src="docs/img/logo-light.svg#gh-light-mode-only" alt="shuntman" width="433">
-  <img src="docs/img/logo-dark.svg#gh-dark-mode-only" alt="shuntman" width="433">
+  <img src="docs/img/logo-dark.svg#gh-dark-mode-only" alt="shuntman" width="433"><br>
+  <sub>Self-hosted GitHub Actions runners on your own machines</sub>
 </h1>
 
 <p align="center">
@@ -31,6 +32,8 @@ throwaway Docker container, and no token is stored in the repository.
 
 ![A push fans out 13 jobs across the slots of a Mac, a Linux PC and a Windows PC through WSL2; at night the fallback setting sends jobs to GitHub-hosted runners, makes them wait, or lets the workflow skip them](docs/img/demo.gif)
 
+The same demo is [on YouTube](https://youtu.be/pSUFdALeiGw) as a video.
+
 Status: 1.x, one maintainer. Jobs have run on Apple silicon with Docker Desktop on macOS 27; on bare Ubuntu 24.04, x86_64 and arm64, with Docker Engine; and on Ubuntu 24.04 under WSL2 on an x86_64 Windows PC, with Docker Engine in the distro and with Docker Desktop's WSL backend. Other combinations are untested ([Requirements](#requirements)).
 
 ![Your machines (a Mac, a Linux PC, a Windows PC through WSL2) write heartbeats into repository variables; a GitHub-hosted route job reads them and sends the jobs to the machines' label, or applies the fallback (hosted by default, wait or skip) when no heartbeat is fresh](docs/img/routing-light.svg#gh-light-mode-only)
@@ -43,11 +46,10 @@ Status: 1.x, one maintainer. Jobs have run on Apple silicon with Docker Desktop 
   the minute. Here the jobs run on your machines, and GitHub's runners take only the jobs that arrive
   while none of them is serving, plus the short `route` job of every run.
 - **CI still runs when your machines sleep, with no secret.** Each machine writes a heartbeat into a
-  repository variable, and a `route` job reads it to choose the machines' label or a hosted one. The
-  usual selector, runner-fallback-action, chooses from the runners the REST API lists, with a token
+  repository variable, and a `route` job reads it to choose the machines' label or a hosted one. A
+  selector such as runner-fallback-action chooses from the runners the REST API lists, with a token
   that can read the repository's runners
-  ([Compared with](#compared-with-other-self-hosted-runner-tools)). For a scale-set pool like this
-  one, that API lists no runner while the pool is idle, and a runner with no labels while one is up.
+  ([Compared with](#compared-with-other-self-hosted-runner-tools)).
 - **A job gets a throwaway container, not your machine.** A plain self-hosted runner runs jobs as your
   user, with your files and your Docker. Here each job runs in a fresh container that is removed
   when it ends, as a non-root user, with no Docker socket and no host folders.
@@ -115,7 +117,8 @@ git checkout "$(gh release view --json tagName --jq .tagName)" && ./install.sh
   It does not overflow while the fresh machines are busy: their jobs queue for a free slot.
 - The `route` job itself runs on a GitHub-hosted runner. When GitHub blocks the account's hosted jobs
   (the included usage used up, with a budget set to stop usage or no valid payment method), `route`
-  does not start and nothing is routed. Whether self-hosted jobs run during such a block is untested.
+  does not start and nothing is routed. A workflow can do without it
+  ([Run with no hosted job](docs/routing.md#run-with-no-hosted-job)).
 
 ## Quick Start
 
@@ -334,7 +337,7 @@ To remove everything the installer placed, run `./install.sh --uninstall` (see
 ## How it works: slots, heartbeats and labels
 
 1. A repository opts in by committing a marker, `.github/shuntman.json`, on its default branch.
-2. A `shuntman` program on each machine registers one scale set per served repository and starts one
+2. A `shuntman` program on each machine registers scale sets for each served repository and starts one
    ephemeral runner container per job, up to the machine's slot limit.
 3. Each machine publishes a heartbeat as a repository variable. A hosted `route` job reads the
    heartbeats and decides whether the expensive jobs run on your machines or on a hosted runner.
@@ -396,25 +399,31 @@ otherwise; with `arch` it counts only the machines of that architecture. The wor
 form, `arch`, every input and output, and the heartbeat format. `shuntman status --machines` shows every
 machine of the pool ([runbook](docs/runbook.md#the-fleet)).
 
-With several machines, the marker can order them: `"machines": ["ALPHA", "BETA"]` lists heartbeat machine
-names (1 to 12 of `A-Z` and `0-9`, each once), and a machine it does not list comes after the listed ones,
-by name. Each machine reads the repository's variables every 30 seconds and takes none of its jobs while a
-machine of its own architecture earlier in the order has a fresh heartbeat with a free slot, so jobs go to
-the first machine with room and spill over to the next. `machines` orders the machines of one
-architecture: a machine of the other one never holds a machine back. A Mac that goes to sleep keeps a
-fresh heartbeat for up to 5 minutes, so the machines after it may wait about 6 minutes before they take
-its jobs. Without `machines` every fresh machine takes jobs as it can, and the docker class is never held
-back.
+With several machines, `shuntman order BETA ALPHA` on any one of them sets which takes jobs first, for every
+repository it serves (heartbeat machine names; one it does not list comes after the listed ones, by name).
+`shuntman order` prints the order set there, `shuntman order --clear` removes it, and the latest order set on
+any machine wins. The pool publishes it in the repository variable `SHUNTMAN_ORDER`, and every machine reads
+the variables once a minute; until they all have read a new order, two machines can each leave a job to the
+other, for up to about a minute. No machine follows an order in a repository it could not be published to, and
+`shuntman status` says why. A machine takes no new container job while an earlier one, of either
+architecture, has a free slot and a heartbeat at most 240 seconds old; with
+[robosled](docs/runbook.md#robosled), it also takes no more jobs than its memory holds while any other machine
+has room, with an order or without. Jobs tied to an architecture wait only for machines of that architecture.
+Without an order, every fresh machine takes jobs as it can. The docker class is never held back.
+`shuntman status` on a machine that takes no new job says why, such as
+`healthy, takes no new job: ALPHA comes before this machine in the order and has room`. It
+also names a waiting job that needs an architecture this machine does not serve.
 
 ### What happens when no machine is awake
 
 When `route` falls back in `auto` mode, it says so in the run, as an annotation on the `route` job.
-The jobs still run, on the hosted label. With the workflow of step 3, the three cases read:
+The jobs still run, on the hosted label. With the workflow of step 3, the four cases read:
 
 ```
 ::notice title=shuntman::no heartbeat found; running on ubuntu-24.04-arm
 ::warning title=shuntman::no fresh heartbeat (the newest, SHUNTMAN_HB_EXAMPLEMACBO, is 1d 18h old); running on ubuntu-24.04-arm
 ::warning title=shuntman::no fresh heartbeat (the newest, SHUNTMAN_HB_EXAMPLEMACBO, is in the future); running on ubuntu-24.04-arm
+::warning title=shuntman::no fresh heartbeat (the newest, SHUNTMAN_HB_EXAMPLEMACBO, is asleep or stopped); running on ubuntu-24.04-arm
 ```
 
 - The notice: the repository has no heartbeat variable at all. No machine has ever published one, or
@@ -424,6 +433,8 @@ The jobs still run, on the hosted label. With the workflow of step 3, the three 
   [CI went hosted](docs/runbook.md#ci-went-hosted).
 - The second warning: the newest heartbeat is more than 30 seconds ahead of the runner's clock; fix
   that machine's clock.
+- The third warning: that machine said it can start no jobs: it is asleep, its pool stopped, Docker is
+  down there, or the project is unhealthy on it.
 
 `mode: hosted` forces the hosted label and prints no annotation. The `fallback` input changes what
 `auto` does when no machine is fresh: `wait` keeps the local label, so the jobs wait for one, and `skip`
@@ -490,17 +501,15 @@ takes effect without a restart; a lowered cap stops no running job. `shuntman st
 the last valid cap staying in force, and reported (`config invalid`); the runbook has
 [the details](docs/runbook.md#limiting-concurrent-jobs). Nothing writes the file for you.
 
-[robosled](https://github.com/robosled/robosled) is a separate, optional memory guard for macOS
-(Linux experimental); the pool runs without it, and finds it on any OS. The pool has run with it on
-macOS only. Where robosled is installed
-([runbook](docs/runbook.md#robosled)), each job's runner takes its job at once and
+[robosled](https://github.com/robosled/robosled) is a separate, optional queue that starts
+the builds and tests of coding agents when their memory is free, on macOS, Linux and WSL2
+([how the two work together](https://robosled.dev/robosled-and-shuntman/)). The pool runs without it, and
+finds it on any OS. The two are tested together on macOS and on WSL2; plain Linux is untried. Where
+robosled is installed ([runbook](docs/runbook.md#robosled)), each job's runner takes its job at once and
 parks before the first step until robosled admits its memory; `shuntman status` shows the parked runners
-(`robosled: parked 1, held 0`). That needs a robosled whose `robosled run` accepts `--age`; with an
-older one the pool runs as it does without robosled, and `shuntman status` says so under each class:
-`robosled: off, jobs run without the memory budget: the installed robosled is too old for the budget (robosled-too-old)`.
-robosled also reports `mem.admits_mib`, which caps the free slots the heartbeat
-reports; without it the heartbeat reports the pool's own free slots.
-Without robosled the jobs run at once.
+(`robosled: parked 1, held 0`), and the heartbeat reports no more free slots than robosled has memory
+for. A container job reserves its whole memory limit for its first minute and 2 GiB after it, since
+robosled sees what the container then uses. Without robosled, or with one that refuses the pool's request, the jobs run at once.
 
 
 ## Status
@@ -542,8 +551,8 @@ can still reach your LAN and some host services. [SECURITY.md](SECURITY.md) list
 
 ### What happens when my machine is asleep or offline?
 
-Every machine writes a heartbeat into a repository variable. A heartbeat older than five minutes
-counts as stale. When no machine for the job has a fresh one, the `route` job applies your
+Every machine writes a heartbeat into a repository variable. A Mac withdraws it before it sleeps, as
+any machine does when its pool stops; one that goes offline without a word counts as stale after five minutes. When no machine for the job has a fresh one, the `route` job applies your
 `fallback` setting:
 - `hosted` (the default): the jobs go to GitHub-hosted runners, and the run says why;
 - `wait`: the jobs keep your machines' label and start when one wakes up;
@@ -590,8 +599,16 @@ Jobs that run on your machines use none of the hosted minutes. While a machine i
 cost of a run is fixed: the only hosted job among those you moved is `route`, one short job on
 `ubuntu-slim` in the Quick Start, however many jobs the run has and however long they take. Jobs go
 to hosted runners when no machine is awake and the fallback is `hosted`. If GitHub blocks the
-account's hosted jobs, `route` cannot start, so nothing is routed. Whether self-hosted jobs run
-during such a block has not been tested.
+account's hosted jobs, `route` cannot start, so nothing is routed.
+
+### Can CI run when GitHub refuses my hosted jobs over billing?
+
+GitHub then fails each hosted job within seconds, with "The job was not started because recent account
+payments have failed or your spending limit needs to be increased". It does not bill self-hosted
+runners, and in December 2026 one person reported a self-hosted job that finished while hosted ones were
+still refused. We have not been through such a block with this pool. The `route` job is hosted, so take
+it out: [Run with no hosted job](docs/routing.md#run-with-no-hosted-job) has two ways, and what is known
+about the block.
 
 ### Can a coding agent set it up for me?
 
@@ -600,6 +617,23 @@ Yes, any coding agent that loads the Agent Skills format.
 through the Quick Start: it checks that the repository and the machine fit, writes the marker and
 the `route` job, and asks before it commits, pushes or runs the installer. On Linux and WSL2 you
 run the installer yourself, since it needs `sudo`.
+
+### How do I install the skill for Claude Code or Codex?
+
+With the [skills](https://github.com/vercel-labs/skills) CLI, which needs Node.js:
+
+```bash
+npx skills add shuntman/shuntman --global --agent claude-code codex
+```
+
+It puts the skill in `~/.agents/skills/shuntman`, where Codex reads it, and links it into
+`~/.claude/skills` for Claude Code. Then ask the agent to set up shuntman. Tested with Claude Code
+2.1 and Codex CLI 0.177 on macOS (December 2026): each lists the `shuntman` skill after the install.
+
+The skill also installs for Cursor (now Grok Build), OpenCode, Gemini CLI, Antigravity, GitHub Copilot,
+Windsurf (now Devin Desktop), Cline, Kilo Code, Zed, Goose and Amp: run `npx skills add shuntman/shuntman`
+and pick your agent. Their documentation says they load skills from `.agents/skills`; we have run it only
+in Claude Code and Codex. You do not need an agent to use shuntman.
 
 ### Is it faster than GitHub-hosted runners?
 
@@ -625,6 +659,10 @@ It can be, depending on your machine and your jobs.
   when CI went hosted, a repository is not served or a job stays queued.
 - [docs/routing.md](docs/routing.md): the `route` action's inputs and outputs, the sharded form, the
   heartbeat format, and the routing with another runner.
+- [Fall back to GitHub-hosted runners when your self-hosted runner is offline](https://shuntman.github.io/fallback-to-github-hosted-runners/):
+  on shuntman's site, with this pool or any other runner.
+- [One self-hosted runner for several repositories of a personal account](https://shuntman.github.io/one-runner-for-several-repositories/):
+  on shuntman's site, in three ways.
 - [docs/docker-class.md](docs/docker-class.md): jobs that need Docker, one throwaway VM per job.
 - [skills/shuntman/SKILL.md](skills/shuntman/SKILL.md): the Quick Start as an Agent Skill, for a
   coding agent that sets the pool up with you.
@@ -643,4 +681,5 @@ describes. The code that adapts `actions/scaleset` is credited in [third_party/N
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). The binary holds other modules' code, under
+[their licenses](THIRD_PARTY_LICENSES.md).

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shuntman/shuntman/internal/github"
 	"github.com/shuntman/shuntman/internal/supervisor"
 )
 
@@ -57,7 +58,17 @@ func getWith(t *testing.T, h http.Handler, method, path, auth string) *httptest.
 // gateway, and must not read another project's build output.
 func TestHealthzWithoutTheTokenIsRedacted(t *testing.T) {
 	snap := sample()
+	snap.Projects = append(snap.Projects, supervisor.ProjectHealth{Repo: "example/unserved", Reason: "invalid marker", Class: "setup", Unserved: true})
+	snap.Fleet = &supervisor.Fleet{Machines: []supervisor.MachineState{{Machine: "OTHERMAC"}}}
+	snap.Unwoken = []supervisor.UnwokenRunner{{Runner: "SURVIVOR"}}
+	snap.Projects[0].NoNewJobs = "OTHERMAC comes first"
+	snap.Projects[0].OrderError = "SECRET_URL refused"
+	snap.Quota = &github.Quota{Left: 4321}
+	snap.Projects[0].Elsewhere = &supervisor.ElsewhereJob{Label: "SECRET_URL"}
 	h := handler(func() supervisor.Snapshot { return snap })
+	if body := getWith(t, h, http.MethodGet, "/healthz", "Bearer "+testToken).Body.String(); !strings.Contains(body, "example/unserved") || !strings.Contains(body, `"no_new_jobs":"OTHERMAC comes first"`) || !strings.Contains(body, `"order":null,"machines":[{"machine":"OTHERMAC"`) {
+		t.Fatalf("the full body lacks the repository that is not served, or the machines: %s", body)
+	}
 	for name, auth := range map[string]string{
 		"none":           "",
 		"wrong":          "Bearer fedcba9876543210",
@@ -73,7 +84,7 @@ func TestHealthzWithoutTheTokenIsRedacted(t *testing.T) {
 				t.Fatalf("status = %d, want 200: the status code is not a secret", rec.Code)
 			}
 			body := rec.Body.String()
-			for _, leak := range []string{"SECRET_URL", "no CA bundle", "deploy", "actions/runs", "shuntman-job/beta", "example.invalid/alpha"} {
+			for _, leak := range []string{"SECRET_URL", "no CA bundle", "deploy", "actions/runs", "shuntman-job/beta", "example.invalid/alpha", "example/unserved", "OTHERMAC", "4321", "SURVIVOR", `"order"`} {
 				if strings.Contains(body, leak) {
 					t.Errorf("the redacted body carries %q: %s", leak, body)
 				}

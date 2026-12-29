@@ -35,20 +35,22 @@ func fleetExample() []fleetRepo {
 		}
 		if i == 0 {
 			r.Vars["SHUNTMAN_HB_OLDMAC"] = hb(2*86400+3*3600, "2 1 arm64")
+			r.Vars["SHUNTMAN_HB_RESTMAC"] = "0 2 0 arm64"
 		}
 		repos = append(repos, r)
 	}
 	return repos
 }
 
-const fleetExampleTable = `machine       arch   heartbeat         slots  free  repositories
-EXAMPLEMACBO  arm64  fresh, 1m ago     3      2     6 of 6
-EXAMPLEPC     amd64  fresh, 3m ago     6      4     4 of 4
-OLDMAC        arm64  stale, 2d 3h ago  2      -     0 of 6
+const fleetExampleTable = `machine       arch   heartbeat          slots  free  repositories
+EXAMPLEMACBO  arm64  fresh, 1m ago      3      2     6 of 6
+EXAMPLEPC     amd64  fresh, 3m ago      6      4     4 of 4
+OLDMAC        arm64  stale, 2d 3h ago   2      -     0 of 6
+RESTMAC       arm64  asleep or stopped  2      -     0 of 6
 `
 
 // EXAMPLEPC counts four repositories: two markers list arm64 only. OLDMAC is
-// stale, so its free slots are not shown.
+// stale, so its free slots are not shown; RESTMAC withdrew its heartbeat.
 func TestFleetRendersTheExample(t *testing.T) {
 	if got := formatFleet(fleetRows(fleetExample(), fleetNow)); got != fleetExampleTable {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, fleetExampleTable)
@@ -196,18 +198,34 @@ func TestFleetErroredRepository(t *testing.T) {
 	if !slices.Equal(vars.read, []string{"example/alpha"}) {
 		t.Errorf("read %v, want example/alpha only", vars.read)
 	}
-	if !strings.Contains(stderr, `example/fl\u001baky`) || strings.ContainsRune(stderr+stdout, 0x1b) {
-		t.Errorf("stderr %q: want the repository named, with the escape made harmless", stderr)
+	if strings.Count(stderr, "\n") != 1 || !strings.Contains(stderr, `example/fl\x1baky`) || !strings.Contains(stderr, "HTTP 502") || strings.ContainsRune(stderr+stdout, 0x1b) {
+		t.Errorf("stderr %q: want one line with the repository and the reason, with the escape made harmless", stderr)
 	}
 	var got fleetJSON
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatalf("stdout %q: %v", stdout, err)
 	}
-	if len(got.Errors) != 1 || got.Errors[0].Repo != `example/fl\u001baky` || got.Errors[0].Error == "" {
+	if len(got.Errors) != 1 || got.Errors[0].Repo != `example/fl\u001baky` || !strings.Contains(got.Errors[0].Error, "HTTP 502") {
 		t.Errorf("errors %+v, want example/fl\\u001baky with a reason", got.Errors)
 	}
 	if len(got.Machines) != 1 || got.Machines[0].Machine != "EXAMPLEMAC" {
 		t.Errorf("machines %+v, want EXAMPLEMAC from example/alpha", got.Machines)
+	}
+}
+
+// A failed listing is an error of no repository: --json still prints its
+// document, the table nothing. Mutation: returning before the document.
+func TestFleetListingFails(t *testing.T) {
+	const want = `{"machines":[],"errors":[{"repo":"","error":"listing private repositories: HTTP 502"}]}` + "\n"
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{{[]string{"status", "--machines", "--json"}, want}, {[]string{"status", "--machines"}, ""}} {
+		svc := fleetServices(t, &fakeSource{err: errors.New("HTTP 502")}, &fakeVars{})
+		code, stdout, stderr := do(t, svc, tc.args...)
+		if code != exitError || stdout != tc.want || strings.Count(stderr, "HTTP 502") != 1 {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q; want 1 and %q", tc.args, code, stdout, stderr, tc.want)
+		}
 	}
 }
 

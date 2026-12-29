@@ -15,6 +15,12 @@ import (
 
 const jitSecret = "JITSECRET-0123456789abcdef"
 
+// stubEnv records the arguments of env, which any user of a Linux host can read.
+const stubEnv = `#!/bin/sh
+printf '%s\n' "$@" >> "$OUT/env.argv"
+exec /usr/bin/env "$@"
+`
+
 // stubRun is the fake run.sh. It records its argument vector and environment,
 // then follows the two paths of the real run.sh (v2.338.0), keyed on
 // RUNNER_MANUALLY_TRAP_SIG:
@@ -84,6 +90,7 @@ func newRig(t *testing.T) *rig {
 	r.write(filepath.Join(r.mount, "run.sh"), stubRun, 0o755)
 	r.write(filepath.Join(r.mount, "park.sh"), string(Park), 0o755)
 	r.write(filepath.Join(r.mount, "bin", "Runner.Listener"), stubListener, 0o755)
+	r.write(filepath.Join(r.bin, "env"), stubEnv, 0o755)
 	r.ldconfig(false)
 	// The kernel's view of the process, as in /proc/self/status: real,
 	// effective, saved and filesystem uids and gids.
@@ -183,7 +190,22 @@ func waitFor(t *testing.T, path string) {
 	t.Fatalf("%s never appeared", path)
 }
 
-func TestEntrypointForwardsTermAndNeverExports(t *testing.T) {
+// onlyInTheVariable checks that the configuration reached run.sh in the
+// variable the runner reads and drops, and nowhere else. Mutations: passing it
+// as --jitconfig; setting the variable as an argument of env; exporting it
+// under another name too.
+func (r *rig) onlyInTheVariable() {
+	r.t.Helper()
+	env := r.read("env")
+	if !strings.Contains("\n"+env, "\nACTIONS_RUNNER_INPUT_JITCONFIG="+jitSecret+"\n") || strings.Count(env, jitSecret) != 1 {
+		r.t.Errorf("want the configuration in ACTIONS_RUNNER_INPUT_JITCONFIG alone, got the environment:\n%s", env)
+	}
+	if argv := r.read("argv") + r.read("env.argv"); strings.Contains(argv, jitSecret) {
+		r.t.Errorf("the configuration is in an argument: %q", argv)
+	}
+}
+
+func TestEntrypointForwardsTermAndHidesTheConfiguration(t *testing.T) {
 	r := newRig(t)
 	cmd := r.cmd(jitSecret + "\n")
 	var stderr bytes.Buffer
@@ -213,17 +235,7 @@ func TestEntrypointForwardsTermAndNeverExports(t *testing.T) {
 	if !strings.Contains(r.read("env"), "RUNNER_MANUALLY_TRAP_SIG=1") {
 		t.Error("run.sh was not started with RUNNER_MANUALLY_TRAP_SIG=1")
 	}
-	env := r.read("env")
-	if env == "" {
-		t.Fatal("the stub recorded no environment")
-	}
-	if strings.Contains(env, jitSecret) {
-		t.Errorf("the JIT configuration is in the stub's environment")
-	}
-	argv := strings.Split(strings.TrimSpace(r.read("argv")), "\n")
-	if len(argv) != 2 || argv[0] != "--jitconfig" || argv[1] != jitSecret {
-		t.Errorf("stub argv = %q, want --jitconfig and the configuration", argv)
-	}
+	r.onlyInTheVariable()
 	if r.read("root_not_writable") != "" {
 		t.Error("the runner root is not writable")
 	}
@@ -287,9 +299,7 @@ func TestEntrypointReadsTheLastLineWithoutNewline(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.read("argv"); !strings.Contains(got, jitSecret) {
-		t.Fatalf("argv = %q", got)
-	}
+	r.onlyInTheVariable()
 }
 
 func TestEntrypointNeedsAConfiguration(t *testing.T) {
@@ -317,8 +327,73 @@ func TestEntrypointNeverStartsWithAnInheritedJitVariable(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if env := r.read("env"); strings.Contains(env, jitSecret) || strings.Contains(env, "shuntman_jit") {
-		t.Errorf("the stub's environment carries the JIT variable:\n%s", env)
+	r.onlyInTheVariable()
+}
+
+// The runner reads its input variables without regard to case. In its root it
+// reads a .runner_migrated before the pool's .runner, its credentials the same
+// way, and sets every line of a .env over its environment. None of these may
+// survive from the image, whatever shell options it sets; what else it keeps
+// there does, also a folder that cannot be emptied. Mutations: unsetting only the
+// name in capitals; leaving one file out; removing every name with a dot.
+func TestEntrypointDropsAConfigurationTheImageHolds(t *testing.T) {
+	r := newRig(t)
+	old := []string{".env", ".runner", ".runner_migrated", ".credentials", ".credentials_migrated", ".credentials_rsaparams", ".service", ".path"}
+	kept := []string{".setup_info", ".cache/root", "_work/_tool"}
+	for _, name := range append(old, kept...) {
+		p := filepath.Join(r.root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r.write(p, "ACTIONS_RUNNER_INPUT_JITCONFIG=old\n", 0o644)
+	}
+	cache := filepath.Join(r.root, ".cache")
+	if err := os.Chmod(cache, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cache, 0o755) })
+	cmd := r.cmd(jitSecret + "\n")
+	cmd.Env = append(cmd.Env, "SHELLOPTS=noglob", "actions_runner_input_jitconfig=old", "Actions_Runner_Input_JitConfig=old", "ACTIONS_RUNNER_INPUT_OTHER=kept", "STUB_EXIT_NOW=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	r.onlyInTheVariable()
+	env := r.read("env")
+	if n := strings.Count(strings.ToUpper(env), "ACTIONS_RUNNER_INPUT_JITCONFIG="); n != 1 {
+		t.Errorf("the runner gets %d spellings of the variable, want 1:\n%s", n, env)
+	}
+	if !strings.Contains(env, "ACTIONS_RUNNER_INPUT_OTHER=kept\n") {
+		t.Error("another variable of the image is gone")
+	}
+	for _, name := range old {
+		if _, err := os.Lstat(filepath.Join(r.root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the image's %s is still beside the runner (%v)", name, err)
+		}
+	}
+	for _, name := range kept {
+		if _, err := os.Stat(filepath.Join(r.root, name)); err != nil {
+			t.Errorf("the image's own file is gone: %v", err)
+		}
+	}
+}
+
+// A file that would decide who the runner is and cannot be removed stops the
+// start, by name; another does not. Mutations: starting anyway; stopping for
+// every file.
+func TestEntrypointStopsForAnOldRunnerItCannotRemove(t *testing.T) {
+	for name, code := range map[string]int{".runner_migrated": 2, ".env": 2, ".path": 0} {
+		r := newRig(t)
+		r.write(filepath.Join(r.bin, "rm"), "#!/bin/sh\nexit 1\n", 0o755)
+		if err := os.MkdirAll(r.root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r.write(filepath.Join(r.root, name), "old\n", 0o644)
+		cmd := r.cmd(jitSecret + "\n")
+		cmd.Env = append(cmd.Env, "STUB_EXIT_NOW=0")
+		out, err := cmd.CombinedOutput()
+		if got := exitCode(t, err); got != code || (r.read("env") != "") != (code == 0) || strings.Contains(string(out), name+" cannot be removed") != (code == 2) {
+			t.Errorf("%s: exit %d, runner started %v, output %q; want exit %d", name, got, r.read("env") != "", out, code)
+		}
 	}
 }
 

@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shuntman/shuntman/internal/admit"
+	"github.com/shuntman/shuntman/internal/github"
 	"github.com/shuntman/shuntman/internal/health"
 	"github.com/shuntman/shuntman/internal/supervisor"
 )
@@ -57,6 +59,80 @@ func statusServices(status int, snap supervisor.Snapshot, asked *string) (servic
 		}
 		return status, body, nil
 	}}, body
+}
+
+// Mutation: "healthy" alone, which leaves an idle machine unexplained.
+func TestStatusSaysWhyNoNewJobIsTaken(t *testing.T) {
+	snap := statusFixture()
+	snap.Projects[0].NoNewJobs = "ALPHA\x1b comes first"
+	svc, _ := statusServices(http.StatusOK, snap, nil)
+	if _, stdout, _ := do(t, svc, "status"); !strings.Contains(stdout, "  example/DNA         healthy, takes no new job: ALPHA\\u001b comes first\n") {
+		t.Fatalf("stdout:\n%s", stdout)
+	}
+}
+
+// Mutation: a slot in use and nothing else.
+func TestStatusNamesARunnerThatIsNotWoken(t *testing.T) {
+	snap := statusFixture()
+	snap.Unwoken = []supervisor.UnwokenRunner{{Runner: "shuntman-a\x1b", Repo: "example/DNA\x1b"}, {Runner: "shuntman-b"}}
+	svc, _ := statusServices(http.StatusOK, snap, nil)
+	const rest = ", of an earlier pool, may still be parked: waking it failed and is tried again. " +
+		"To end it, cancel its job on GitHub, but only if no step after \"Set up runner\" has begun\n"
+	const want = "\nrunner shuntman-a\\u001b for example/DNA\\u001b" + rest + "runner shuntman-b" + rest
+	if _, stdout, _ := do(t, svc, "status"); !strings.Contains(stdout, want) {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+// Mutation: leaving the order that nobody follows to the log.
+func TestStatusSaysThatTheOrderIsNotPublished(t *testing.T) {
+	snap := statusFixture()
+	snap.Projects[0].OrderError = "publishing it failed: HTTP 403\n"
+	svc, _ := statusServices(http.StatusOK, snap, nil)
+	const want = "  example/DNA         healthy\n    publishing it failed: HTTP 403\\u000a\n"
+	if _, stdout, _ := do(t, svc, "status"); !strings.Contains(stdout, want) {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+// Each line is true beside the header. Mutations: a bare "healthy" while
+// Docker is down; "unhealthy" for a repository that is not for this machine.
+func TestStatusOfAnIdleMachine(t *testing.T) {
+	snap := statusFixture()
+	arm := &supervisor.ElsewhereJob{Label: "a-local-arm64\n", Arch: "arm64", SeenS: 180}
+	snap.Projects[0].Elsewhere = arm
+	svc, _ := statusServices(http.StatusOK, snap, nil)
+	const needs = "    a job that was waiting 3m0s ago needs arm64 (a-local-arm64\\u000a), which this machine does not serve\n"
+	const healthy = "  example/DNA         healthy\n" + needs
+	if _, stdout, _ := do(t, svc, "status"); !strings.Contains(stdout, healthy) {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", stdout, healthy)
+	}
+	snap.Docker = false
+	snap.Projects = []supervisor.ProjectHealth{
+		{Repo: "example/a", Healthy: true, Elsewhere: arm},
+		{Repo: "example/b", Class: "arch", Reason: "its marker lists arm64, and this machine is amd64"},
+	}
+	svc, _ = statusServices(http.StatusServiceUnavailable, snap, nil)
+	const want = "  example/a  healthy, but no job starts while Docker is down\n" + needs +
+		"  example/b  not served here: its marker lists arm64, and this machine is amd64\n"
+	if _, stdout, _ := do(t, svc, "status"); !strings.HasSuffix(stdout, want) {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", stdout, want)
+	}
+}
+
+// Less than a fifth of GitHub's hourly requests left is said, before the
+// heartbeats fail for want of them. Mutations: never; always.
+func TestStatusWarnsOfTheQuota(t *testing.T) {
+	reset := time.Date(2027, 1, 2, 11, 33, 0, 0, time.Local)
+	for left, want := range map[int]string{999: "GitHub requests: 999 of 5000 left for this login until 11:33\n", 1000: ""} {
+		snap := statusFixture()
+		snap.Quota = &github.Quota{Limit: 5000, Left: left, ResetUnix: reset.Unix()}
+		svc, _ := statusServices(http.StatusOK, snap, nil)
+		_, stdout, _ := do(t, svc, "status")
+		if _, after, _ := strings.Cut(stdout, "in use\n"); !strings.HasPrefix(after, want+"  example/DNA") {
+			t.Errorf("%d left:\n%s\nwant %q", left, stdout, want)
+		}
+	}
 }
 
 func TestStatusPrintsProjects(t *testing.T) {
@@ -130,6 +206,20 @@ func TestStatusShowsTheJobsCap(t *testing.T) {
 		first, _, _ := strings.Cut(stdout, "\n")
 		if !strings.HasSuffix(first, "2 in use"+tc.suffix) {
 			t.Errorf("jobs %+v: first line %q should end with %q", tc.jobs, first, "2 in use"+tc.suffix)
+		}
+	}
+}
+
+// A pool that has not read Docker yet does not blame it, and names a lost
+// login, which it may wait for. Mutation: printing the unread fields.
+func TestStatusOfAStartingPool(t *testing.T) {
+	for login, want := range map[bool]string{
+		true:  "pool v9.9.9 (abc1234) is starting: it has not read Docker or prepared the runner image yet, login ok\n",
+		false: "pool v9.9.9 (abc1234) is starting: it has not read Docker or prepared the runner image yet, login lost\n",
+	} {
+		svc, _ := statusServices(http.StatusServiceUnavailable, supervisor.Snapshot{Version: "v9.9.9", Commit: "abc1234", Login: login, Starting: true}, nil)
+		if code, stdout, _ := do(t, svc, "status"); code != exitError || stdout != want {
+			t.Errorf("exit %d, stdout %q; want 1 and %q", code, stdout, want)
 		}
 	}
 }
@@ -374,7 +464,7 @@ func TestStatusShowsRobosled(t *testing.T) {
 		"  example/alpha (docker)  healthy\n    robosled: parked 2, held 3\n" +
 		"  example/beta (docker)   healthy\n    robosled: parked 0, held 1, unbudgeted 1 (timeout)\n" +
 		"  example/gamma (docker)  healthy\n    robosled: off, jobs run without the memory budget: no robosled was found, or it could not be run (not-installed)\n" +
-		"  example/delta           healthy\n    robosled: off, jobs run without the memory budget: the installed robosled is too old for the budget (robosled-too-old)\n" +
+		"  example/delta           healthy\n    robosled: off, jobs run without the memory budget: robosled refused the pool's request; the pool's log has its message (robosled-too-old)\n" +
 		"  example/epsilon         healthy\n    robosled: off, jobs run without the memory budget: robosled could not be started (start)\n" +
 		"  example/omega           healthy\n    robosled: off, jobs run without the memory budget (unknown)\n"
 	if !strings.Contains(stdout, want) {

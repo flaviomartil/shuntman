@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,7 +121,9 @@ func formatFleet(rows []fleetRow) string {
 	_, _ = fmt.Fprintln(w, "machine\tarch\theartbeat\tslots\tfree\trepositories")
 	for _, r := range rows {
 		beat := "in the future"
-		if r.age >= -machine.MaxAhead {
+		if r.Epoch == machine.Withdrawn {
+			beat = "asleep or stopped"
+		} else if r.age >= -machine.MaxAhead {
 			state := "stale"
 			if r.Fresh {
 				state = "fresh"
@@ -156,18 +159,21 @@ func cmdFleet(ctx context.Context, asJSON bool, stdout, stderr io.Writer, svc se
 	// Discovery's warnings carry a failed repository's reason; its skips of
 	// unserved repositories are not this command's business.
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	f, res, ok := discover(ctx, svc, log)
-	if !ok {
+	f, res, err := discover(ctx, svc, log)
+	if err != nil && !asJSON {
 		return exitError
 	}
 	out := fleetJSON{Machines: []fleetRow{}, Errors: []fleetError{}}
+	if err != nil { // of no repository, and on stderr already
+		out.Errors = append(out.Errors, fleetError{Error: clean(err.Error())})
+	}
 	fail := func(repo, msg string) {
 		e := fleetError{Repo: clean(repo), Error: clean(msg)}
 		out.Errors = append(out.Errors, e)
 		_, _ = fmt.Fprintf(stderr, "shuntman: %s: %s\n", e.Repo, e.Error)
 	}
-	for _, r := range slices.Sorted(slices.Values(res.Errored)) {
-		fail(r, "discovery could not read its marker or check its visibility; not shown")
+	for _, r := range slices.Sorted(maps.Keys(res.Errored)) { // discovery's warning named it on stderr
+		out.Errors = append(out.Errors, fleetError{Repo: clean(r), Error: clean(res.Errored[r].Error())})
 	}
 	projects := slices.SortedFunc(slices.Values(res.Projects), func(a, b discovery.Project) int { return strings.Compare(a.Repo, b.Repo) })
 	var repos []fleetRepo
