@@ -151,24 +151,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      - name: KVM
-        run: |
-          if [ ! -e /dev/kvm ]; then
-            echo "::error::/dev/kvm is missing; this runner cannot host a docker-class VM"
-            exit 1
-          fi
-          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-            if ! command -v setfacl >/dev/null; then
-              sudo apt-get update
-              sudo apt-get install -y acl
-            fi
-            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
-          fi
-          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-            echo "::error::/dev/kvm exists but is not readable/writable; QEMU will fail to open it"
-            exit 1
-          fi
-          ls -l /dev/kvm
       - name: Lima and QEMU
         run: |
           sudo apt-get update
@@ -178,16 +160,30 @@ jobs:
           sudo tar -C /usr/local -xzf "$RUNNER_TEMP/lima.tar.gz"
           limactl --version
           qemu-system-x86_64 --version | head -n 1
-      - name: A docker-class job
-        run: go test -tags lima -count=1 -timeout 20m -v ./internal/vm/
-      - name: Lima logs on failure
-        if: ${{ failure() }}
+      - name: Set up KVM and build the VM test
+        # Use sg to pick up the new group without a fresh login.
         run: |
-          for f in "$HOME"/.lima/*/ha.stderr.log "$HOME"/.lima/*/serial*.log; do
-            [ -f "$f" ] || continue
-            echo "=== $f ==="
-            tail -n 100 "$f"
-          done
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is missing; this runner cannot host a docker-class VM"
+            exit 1
+          fi
+          sudo usermod -aG kvm "$(id -un)"
+          if ! sg kvm -c 'test -r /dev/kvm && test -w /dev/kvm'; then
+            echo "::error::QEMU needs read and write access to /dev/kvm"
+            exit 1
+          fi
+          go test -tags lima -c -o "$RUNNER_TEMP/vm.test" ./internal/vm/
+      - name: A docker-class job
+        # Lima normally mirrors the host user. Reserve runner (UID 1001)
+        # for BuildBase by giving Lima a separate login inside the guest.
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          LIMA_HOME="$(mktemp -d)"
+          export LIMA_HOME
+          mkdir "$LIMA_HOME/_config"
+          printf '%s\n' 'user:' '  name: limaci' '  uid: 2000' > "$LIMA_HOME/_config/override.yaml"
+          sg kvm -c 'exec ./vm.test -test.timeout=20m -test.v'
 
   deny-list:
     # Secrets are not exposed to fork pull requests, nor to runs Dependabot
